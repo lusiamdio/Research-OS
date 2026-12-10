@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Research OS",
+  "description": "Enterprise AI Research Operating System for autonomous multi-agent investigation, federated academic discovery, evidence verification, knowledge graphs, and Africa-first policy intelligence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

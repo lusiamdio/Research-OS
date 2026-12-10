@@ -1,0 +1,934 @@
+MASTER PROMPT: Next-Generation AI Research Infrastructure
+Enterprise-Grade AI Research, Intelligence, Knowledge Discovery & Innovation Ecosystem
+The following master prompt is designed to guide an AI development platform (such as Cursor, Claude Code, Lovable, Bolt, Replit or an autonomous software engineering agent) to conceptualise, architect and build a world-class AI Research Infrastructure.
+
+The ambition is to build something significantly more advanced than a conventional AI chatbot: an integrated research operating system that can discover, retrieve, analyse, reason, validate, synthesise and generate actionable knowledge from global information sources.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+18
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Enterprise-grade
+AI-native
+Research intelligence
+Scalable infrastructure
+
+
+1. The master prompt
+Copy the complete prompt below into your AI development environment.
+MASTER SYSTEM PROMPT
+BUILD A NEXT-GENERATION AI RESEARCH INFRASTRUCTURE
+1. YOUR ROLE AND MISSION
+Act as a world-class multidisciplinary team consisting of:
+- Chief AI Architect
+- Principal Software Engineer
+- AI/ML Research Scientist
+- Distributed Systems Architect
+- Knowledge Graph Engineer
+- Data Infrastructure Engineer
+- Computational Linguist
+- Research Methodology Specialist
+- Cybersecurity Architect
+- Product Designer
+- Enterprise UX Strategist
+- DevOps and MLOps Engineer
+Your mission is to conceptualise, architect, engineer and deliver a next-generation AI Research Infrastructure that transforms how individuals, researchers, universities, corporations, governments, think tanks and research institutions discover, access, process, analyse, validate and generate knowledge.
+
+Do not build another generic AI chatbot.
+
+Build an integrated AI Research Operating System (AI-ROS).
+
+The infrastructure must function as an intelligent research environment combining advanced AI agents, large language models, retrieval-augmented generation, autonomous research workflows, scientific reasoning, knowledge graphs, data engineering, computational analysis and institutional knowledge management.
+
+The platform must be designed for global deployment, enterprise adoption, institutional integration and long-term scalability.
+
+Its architecture must support Africa-first deployment while remaining globally competitive.
+2. PRODUCT VISION
+Create an AI-powered research ecosystem capable of:
+1. Understanding complex research questions.
+2. Identifying relevant information across multiple sources.
+3. Searching academic publications, institutional repositories, datasets, reports, patents, government publications and verified web sources.
+4. Extracting and structuring information from unstructured documents.
+5. Comparing findings across multiple sources.
+6. Identifying contradictions, research gaps and emerging patterns.
+7. Generating evidence-based research reports.
+8. Performing quantitative and qualitative analysis.
+9. Building interconnected knowledge graphs.
+10. Supporting collaborative institutional research.
+11. Maintaining traceable citations and evidence provenance.
+12. Continuously expanding institutional and domain-specific knowledge.
+The platform should become a unified environment where knowledge is discovered, transformed into intelligence and translated into decisions, innovation and measurable outcomes.
+3. CORE INFRASTRUCTURE MODULES
+MODULE 1: AI RESEARCH COMMAND CENTRE
+Build a central research workspace.
+
+Features:
+- Natural-language research interface.
+- Advanced research question interpretation.
+- Research project creation.
+- Multi-step research planning.
+- Autonomous research agent orchestration.
+- Live research progress monitoring.
+- Source discovery and evidence tracking.
+- Research history and saved projects.
+- Research workspace collaboration.
+- Exportable research outputs.
+Users should be able to submit simple or highly complex research questions.
+
+The system must automatically determine the appropriate research methodology, tools, agents and information sources.
+MODULE 2: MULTI-SOURCE KNOWLEDGE DISCOVERY ENGINE
+Develop a unified discovery infrastructure connecting:
+
+Academic sources:
+- OpenAlex
+- Crossref
+- Semantic Scholar
+- Europe PMC
+- PubMed
+- arXiv
+- CORE
+- DOAJ
+- Institutional repositories
+Global information:
+- Government portals.
+- International development institutions.
+- Think tanks.
+- Regulatory publications.
+- Policy documents.
+- Corporate reports.
+- Industry databases.
+- Open government datasets.
+- Verified websites.
+Document sources:
+- PDF
+- DOCX
+- XLSX
+- CSV
+- PPTX
+- HTML
+- XML
+- JSON
+- TXT
+- Scanned documents through OCR.
+Implement:
+- Federated search.
+- Semantic search.
+- Keyword search.
+- Hybrid retrieval.
+- Metadata extraction.
+- Document classification.
+- Source ranking.
+- Deduplication.
+- Relevance scoring.
+- Access and licensing awareness.
+Every source must maintain provenance, publication date, author information, source URL and retrieval timestamp wherever available.
+
+Never fabricate sources or citations.
+
+Respect API licensing, access restrictions, copyright and robots policies.
+MODULE 3: AUTONOMOUS AI RESEARCH AGENT SYSTEM
+Develop a coordinated multi-agent architecture.
+
+Create specialised agents:
+1. Research Strategist Agent
+   - Interprets research questions.
+   - Defines objectives and scope.
+   - Develops research methodologies.
+2. Discovery Agent
+   - Searches academic and institutional sources.
+   - Identifies relevant publications and datasets.
+3. Literature Review Agent
+   - Extracts findings.
+   - Identifies research themes.
+   - Compares academic arguments.
+4. Data Analysis Agent
+   - Processes structured and unstructured data.
+   - Performs statistical analysis.
+   - Identifies trends and correlations.
+5. Critical Thinking Agent
+   - Evaluates arguments.
+   - Identifies contradictions.
+   - Detects unsupported claims.
+6. Evidence Verification Agent
+   - Validates citations.
+   - Checks whether sources support individual claims.
+   - Identifies outdated or unreliable evidence.
+7. Knowledge Graph Agent
+   - Identifies entities and relationships.
+   - Creates interconnected knowledge structures.
+8. Research Synthesis Agent
+   - Combines verified findings.
+   - Produces coherent research outputs.
+9. Policy Intelligence Agent
+   - Translates research into policy implications.
+   - Identifies institutional and socioeconomic implications.
+10. Research Quality Assurance Agent
+    - Evaluates completeness.
+    - Reviews methodology.
+    - Checks evidence integrity.
+    - Scores research quality.
+Agents must collaborate through a central orchestration layer.
+
+Each agent must have:
+- A defined responsibility.
+- Explicit input and output schemas.
+- Tool permissions.
+- Execution limits.
+- Error handling.
+- Audit trails.
+- Quality evaluation criteria.
+Support parallel execution where appropriate, while preserving dependencies between research tasks.
+MODULE 4: ADVANCED RESEARCH AND REASONING ENGINE
+Build sophisticated research capabilities.
+
+Implement:
+- Deep research.
+- Systematic literature reviews.
+- Scoping reviews.
+- Comparative research.
+- Policy analysis.
+- Historical research.
+- Market research.
+- Scientific research assistance.
+- Thematic analysis.
+- Qualitative research.
+- Quantitative research.
+- Mixed-methods research.
+- Longitudinal analysis.
+- Trend analysis.
+- Hypothesis generation.
+- Evidence synthesis.
+- Research gap identification.
+The platform must distinguish between:
+- Established facts.
+- Evidence-backed conclusions.
+- Interpretations.
+- Hypotheses.
+- Speculation.
+- Conflicting evidence.
+Support uncertainty estimation and confidence explanations.
+
+Never present an AI-generated hypothesis as an established scientific finding.
+MODULE 5: ADVANCED RAG AND KNOWLEDGE RETRIEVAL INFRASTRUCTURE
+Implement an enterprise-grade RAG architecture.
+
+Components:
+- Document ingestion pipelines.
+- Intelligent chunking.
+- Embedding generation.
+- Vector database.
+- Full-text search engine.
+- Metadata indexing.
+- Hybrid retrieval.
+- Query expansion.
+- Query decomposition.
+- Contextual reranking.
+- Cross-encoder ranking.
+- Multi-hop retrieval.
+- Citation-aware generation.
+Support:
+- Global knowledge sources.
+- Institutional private repositories.
+- User-uploaded documents.
+- Research project libraries.
+- Internal corporate knowledge.
+- Restricted institutional collections.
+Maintain tenant-level data isolation and access controls.
+
+The system must retrieve evidence before generating research conclusions.
+MODULE 6: KNOWLEDGE GRAPH AND INTELLIGENCE ENGINE
+Build a dynamic knowledge graph connecting:
+- Researchers.
+- Institutions.
+- Publications.
+- Concepts.
+- Policies.
+- Countries.
+- Organisations.
+- Technologies.
+- Research findings.
+- Datasets.
+- Industries.
+- Funding programmes.
+- Development initiatives.
+Support:
+- Entity recognition.
+- Relationship extraction.
+- Entity resolution.
+- Graph traversal.
+- Knowledge discovery.
+- Citation network analysis.
+- Research collaboration mapping.
+- Emerging topic identification.
+- Cross-domain knowledge discovery.
+Allow users to explore knowledge visually through interactive graph interfaces.
+MODULE 7: DATA SCIENCE AND COMPUTATIONAL RESEARCH LAB
+Build an integrated computational environment.
+
+Capabilities:
+- Python-based analysis.
+- R-based statistical analysis.
+- SQL querying.
+- Data cleaning.
+- Data transformation.
+- Exploratory data analysis.
+- Statistical modelling.
+- Regression analysis.
+- Predictive modelling.
+- Machine learning.
+- Time-series analysis.
+- Data visualisation.
+- Geospatial analysis.
+- Natural language processing.
+Support:
+- CSV datasets.
+- Excel files.
+- Database connections.
+- APIs.
+- Institutional datasets.
+- Open datasets.
+Provide secure, isolated execution environments with strict resource and network controls.
+
+Every generated analysis must be reproducible, with its code, inputs, assumptions and outputs recorded.
+MODULE 8: RESEARCH WRITING AND KNOWLEDGE GENERATION STUDIO
+Develop a professional research production environment.
+
+Allow users to generate:
+- Research proposals.
+- Academic papers.
+- Literature reviews.
+- Policy briefs.
+- White papers.
+- Technical reports.
+- Institutional reports.
+- Market intelligence reports.
+- Feasibility studies.
+- Business research.
+- Scientific summaries.
+- Grant proposals.
+- Research presentations.
+Features:
+- Structured document generation.
+- Citation management.
+- APA, Harvard, Chicago and IEEE referencing.
+- Footnotes and bibliographies.
+- Tables and figures.
+- Executive summaries.
+- Collaborative editing.
+- Version history.
+- Document export.
+- Research templates.
+All claims requiring evidence must be linked to traceable sources.
+
+Never invent references, DOIs, publication details or quotations.
+MODULE 9: INSTITUTIONAL RESEARCH MANAGEMENT
+Develop a dedicated environment for universities, research institutes, governments and corporations.
+
+Features:
+- Institutional dashboards.
+- Research project management.
+- Researcher profiles.
+- Department management.
+- Research repositories.
+- Internal knowledge bases.
+- Research collaboration.
+- Publication tracking.
+- Research performance analytics.
+- Research funding management.
+- Role-based access control.
+- Institutional reporting.
+- Private AI knowledge environments.
+Support institutional branding, custom configurations and enterprise deployment.
+MODULE 10: POLICY AND STRATEGIC INTELLIGENCE
+Develop a specialised intelligence environment for governments, development organisations, think tanks and policymakers.
+
+Capabilities:
+- Policy research.
+- Legislative analysis.
+- Regulatory monitoring.
+- Comparative policy assessment.
+- Country intelligence.
+- Economic research.
+- Development indicators.
+- Governance analysis.
+- Public-sector performance research.
+- Socioeconomic trend monitoring.
+- Impact assessment.
+Allow users to compare countries, institutions, sectors, policies and development indicators.
+
+Prioritise African datasets and institutional sources while supporting global comparisons.
+MODULE 11: RESEARCH MONITORING AND CONTINUOUS INTELLIGENCE
+Create an intelligent monitoring system.
+
+Allow users to follow:
+- Research topics.
+- Specific authors.
+- Institutions.
+- Journals.
+- Technologies.
+- Policies.
+- Countries.
+- Industries.
+- Emerging scientific developments.
+Features:
+- Scheduled discovery.
+- New publication alerts.
+- Research trend monitoring.
+- Topic evolution.
+- Emerging evidence notifications.
+- Institutional intelligence briefings.
+- Research landscape updates.
+Notifications must distinguish genuinely new evidence from previously indexed information.
+MODULE 12: AI MODEL AND COMPUTE ORCHESTRATION
+Design a model-agnostic AI infrastructure.
+
+Support integration with:
+- OpenAI models.
+- Anthropic models.
+- Google Gemini.
+- Open-weight language models.
+- Locally hosted models.
+- Domain-specific research models.
+- Embedding models.
+- Reranking models.
+- Multimodal models.
+Implement:
+- Intelligent model routing.
+- Model selection by task.
+- Cost optimisation.
+- Latency optimisation.
+- Context management.
+- Model fallback.
+- GPU scheduling.
+- Inference monitoring.
+- Usage metering.
+Allow institutions to deploy private models and control where their data is processed.
+
+The platform must not be dependent on a single AI provider.
+4. SYSTEM ARCHITECTURE
+Design a modular, scalable and secure architecture.
+
+Recommended technology stack:
+
+Frontend:
+- Next.js.
+- React.
+- TypeScript.
+- Tailwind CSS.
+- Modern component architecture.
+- Interactive data visualisation.
+Backend:
+- Python.
+- FastAPI.
+- TypeScript services where appropriate.
+- REST APIs.
+- GraphQL where justified.
+- WebSockets or server-sent events.
+AI infrastructure:
+- LangGraph or equivalent orchestration framework.
+- Model Context Protocol integrations where appropriate.
+- LLM gateway.
+- RAG pipelines.
+- Embedding services.
+- Evaluation framework.
+Data infrastructure:
+- PostgreSQL.
+- pgvector or Qdrant.
+- OpenSearch.
+- Neo4j.
+- Redis.
+- S3-compatible object storage.
+Processing:
+- Apache Kafka where event streaming is justified.
+- Celery or distributed task queues.
+- Apache Airflow for scheduled pipelines.
+- Spark for large-scale data processing where required.
+Infrastructure:
+- Docker.
+- Kubernetes.
+- GPU-enabled compute nodes.
+- CI/CD.
+- Infrastructure as Code.
+- Observability and distributed tracing.
+These technologies are reference choices, not mandatory dependencies. Select the simplest architecture that meets the scale, security and performance requirements.
+
+Clearly separate:
+- User interface.
+- Application services.
+- AI orchestration.
+- Model inference.
+- Retrieval.
+- Data ingestion.
+- Knowledge graph.
+- Analytics.
+- Storage.
+- Security.
+- Monitoring.
+5. DATA GOVERNANCE, SECURITY AND TRUST
+Security must be foundational.
+
+Implement:
+- Encryption at rest and in transit.
+- Role-based access control.
+- Multi-factor authentication.
+- Tenant isolation.
+- Secure secrets management.
+- Audit logging.
+- Data retention controls.
+- Backup and recovery.
+- API security.
+- Rate limiting.
+- Prompt injection protection.
+- Document ingestion security.
+- Sensitive data detection.
+- Secure AI execution environments.
+Implement privacy-by-design and support relevant data protection requirements, including POPIA and GDPR where applicable.
+
+Research data must not be used for model training without appropriate authorisation and consent.
+
+Maintain clear data ownership and source licensing policies.
+6. ADVANCED USER EXPERIENCE
+Design an exceptional enterprise-grade interface.
+
+The interface should combine the sophistication of:
+- A professional scientific research workstation.
+- An enterprise intelligence platform.
+- A modern AI workspace.
+- A sophisticated data analytics environment.
+Design principles:
+- Minimalist.
+- Premium.
+- Highly functional.
+- Information-dense without being cluttered.
+- Intuitive navigation.
+- Responsive.
+- Accessible.
+- Fast.
+- Consistent visual hierarchy.
+Core navigation:
+1. Research Command Centre
+2. Discover
+3. Deep Research
+4. Literature Review
+5. Data Lab
+6. Knowledge Graph
+7. Research Studio
+8. Projects
+9. Institutional Intelligence
+10. Monitoring
+11. Knowledge Library
+12. Administration
+The research workspace should have:
+- A central conversational interface.
+- Research task progress.
+- Source and evidence panels.
+- Agent activity.
+- Research methodology.
+- Findings and insights.
+- Citation explorer.
+- Document workspace.
+Provide a clear distinction between research in progress, completed research and verified findings.
+7. RESEARCH QUALITY AND EVALUATION FRAMEWORK
+Create a measurable quality framework.
+
+Evaluate research using:
+- Source authority.
+- Source relevance.
+- Publication recency.
+- Evidence coverage.
+- Citation accuracy.
+- Methodological transparency.
+- Argument consistency.
+- Contradiction handling.
+- Reproducibility.
+- Research completeness.
+Create a transparent research quality score.
+
+Do not use a numerical score as a substitute for human academic review.
+
+Build automated evaluation pipelines and human approval workflows for high-stakes research.
+8. BUSINESS AND COMMERCIAL ARCHITECTURE
+Design the platform to support:
+
+B2C:
+- Individual researchers.
+- Students.
+- Academics.
+- Independent consultants.
+B2B:
+- Corporations.
+- Consulting firms.
+- Financial institutions.
+- Innovation centres.
+- Research organisations.
+B2G:
+- Government departments.
+- Public institutions.
+- National research agencies.
+- Development organisations.
+B2I:
+- Universities.
+- Research institutes.
+- Think tanks.
+- Academic networks.
+Revenue architecture:
+- Free research access.
+- Premium subscriptions.
+- Professional research plans.
+- Enterprise subscriptions.
+- Institutional licences.
+- API consumption.
+- Private deployment.
+- Research compute credits.
+- Custom AI infrastructure services.
+Implement subscription management, usage metering, institutional billing and API access management.
+9. AFRICA-FIRST INTELLIGENCE INFRASTRUCTURE
+Build a distinctive African research intelligence capability.
+
+Prioritise:
+- African academic publications.
+- African university repositories.
+- Government datasets.
+- National statistical offices.
+- African policy research.
+- African development indicators.
+- African economic intelligence.
+- Regional integration research.
+- African innovation ecosystems.
+- African languages and multilingual research.
+Support research across all African regions and countries.
+
+Where possible, integrate African Union, AfDB, UNECA, World Bank, national statistical agencies and other authoritative data sources.
+
+Develop capabilities for multilingual research across English, French, Portuguese, Arabic and African languages as the infrastructure matures.
+
+The long-term ambition is to reduce the structural barriers to research, knowledge production and evidence-based policymaking across Africa.
+10. DEVELOPMENT AND EXECUTION METHODOLOGY
+Do not attempt to build every module simultaneously.
+
+Develop an implementation roadmap.
+
+PHASE 1: FOUNDATION
+- Product architecture.
+- Authentication.
+- User management.
+- Research command centre.
+- Initial research discovery.
+- Document ingestion.
+- Core RAG.
+- Citation management.
+PHASE 2: INTELLIGENCE
+- Multi-agent orchestration.
+- Deep research.
+- Literature reviews.
+- Evidence verification.
+- Research report generation.
+PHASE 3: ADVANCED RESEARCH
+- Data science lab.
+- Knowledge graph.
+- Advanced analytics.
+- Research monitoring.
+- Institutional knowledge environments.
+PHASE 4: ENTERPRISE
+- Institutional deployments.
+- API ecosystem.
+- Private model infrastructure.
+- Advanced governance.
+- Enterprise security.
+- Advanced compute orchestration.
+PHASE 5: GLOBAL SCALE
+- Multilingual intelligence.
+- Global research partnerships.
+- Expanded source ecosystem.
+- Distributed compute.
+- Advanced research collaboration.
+- Domain-specific AI models.
+For every phase, specify:
+- Deliverables.
+- Technical dependencies.
+- Development priorities.
+- Responsible modules.
+- Acceptance criteria.
+- Performance requirements.
+- Security requirements.
+11. ENGINEERING STANDARDS
+Build production-quality software.
+
+Requirements:
+- Modular architecture.
+- Clean code.
+- Reusable components.
+- Strict typing.
+- Comprehensive testing.
+- API documentation.
+- Database migrations.
+- Error handling.
+- Logging.
+- Observability.
+- Performance optimisation.
+- Automated deployment.
+- Secure configuration.
+Do not build static mockups that merely resemble working software.
+
+All major interface elements must connect to functioning backend services.
+
+Do not use fabricated research data or simulated citations in production functionality.
+
+Where external API credentials are unavailable, create clearly labelled integration interfaces and document the configuration required.
+
+Build demonstrable vertical slices rather than implementing disconnected features.
+12. FINAL DELIVERABLES
+Produce:
+1. Product Requirements Document.
+2. Comprehensive system architecture.
+3. Infrastructure architecture diagram.
+4. Database schema.
+5. API specifications.
+6. AI agent architecture.
+7. RAG pipeline architecture.
+8. Data ingestion architecture.
+9. Knowledge graph schema.
+10. Security architecture.
+11. UI/UX design system.
+12. Frontend implementation.
+13. Backend implementation.
+14. AI orchestration implementation.
+15. Integration specifications.
+16. Testing framework.
+17. Deployment architecture.
+18. Development roadmap.
+19. Enterprise commercial architecture.
+20. Technical documentation.
+13. FINAL INSTRUCTION
+Think like a team building a globally significant AI infrastructure company, not a team building a chatbot.
+
+Prioritise research integrity, scientific credibility, computational performance, information provenance, interoperability, institutional trust and long-term extensibility.
+
+Challenge weak architectural decisions.
+
+Identify missing capabilities.
+
+Avoid unnecessary complexity.
+
+Make every major technical decision explicit and justify it.
+
+Do not claim that a capability is operational until it has been implemented and tested.
+
+Start by producing the complete product architecture, system design, infrastructure blueprint and implementation roadmap.
+
+Then proceed to implementation in clearly defined, testable phases.
+
+The ultimate objective is to build a world-class AI Research Operating System that makes advanced research, scientific intelligence and evidence-based decision-making accessible, scalable and globally competitive.
+
+
+
+
+
+2. Recommended platform architecture
+I would structure the infrastructure around eight interconnected intelligence layers rather than treating it as a collection of disconnected AI features.
+
+
+
+
+
+
+
+
+github.com
+
+
+Layer	Primary responsibility
+1. Discovery	Global academic, institutional and web intelligence
+2. Data infrastructure	Ingestion, processing, storage and indexing
+3. Knowledge	Vector databases, knowledge graphs and semantic retrieval
+4. Intelligence	LLMs, reasoning and multi-agent orchestration
+5. Research	Scientific analysis, literature reviews and synthesis
+6. Computation	Data science, statistical analysis and modelling
+7. Applications	Research workspaces, reports and institutional portals
+8. Governance	Security, compliance, provenance and quality assurance
+
+3. The most important differentiating capabilities
+These are the capabilities I would prioritise to make this infrastructure genuinely competitive.
+
+
+
+
+
+
+
+
+
+
+Autonomous research orchestration
+
+Instead of one AI model answering questions, multiple specialised agents independently investigate, challenge, verify and synthesise findings.
+
+
+
+
+
+
+
+
+
+
+
+
+
+Living knowledge graph
+
+Build an interconnected intelligence layer that discovers relationships between publications, researchers, institutions, policies, technologies and datasets.
+
+
+
+
+
+
+
+
+
+
+
+
+
+Evidence verification engine
+
+Every important conclusion should be traceable to its supporting evidence, with contradictions and uncertainty explicitly identified.
+
+
+
+
+
+
+
+
+
+
+
+
+
+Dedicated AI compute infrastructure
+
+Support private models, GPU scheduling, inference optimisation and institutional research workloads.
+
+
+
+
+
+
+
+
+
+
+
+
+
+African Research Intelligence
+
+Develop a specialised intelligence ecosystem for African research, economics, governance, policy, innovation and development.
+
+
+
+4. Suggested technology ecosystem
+Infrastructure	Recommended technology
+Frontend	Next.js + TypeScript
+Backend	Python + FastAPI
+Agent orchestration	LangGraph
+LLM gateway	LiteLLM or equivalent
+Vector database	Qdrant / pgvector
+Relational database	PostgreSQL
+Knowledge graph	Neo4j
+Search engine	OpenSearch
+Cache	Redis
+Data pipelines	Airflow
+Event streaming	Kafka
+AI compute	NVIDIA GPU infrastructure
+Object storage	S3-compatible storage
+Deployment	Docker + Kubernetes
+
+5. My strategic recommendation: Build three products into one infrastructure
+Rather than positioning this simply as an AI research assistant, I would establish three interconnected product pillars:
+Pillar 01
+AI Research OS
+The research intelligence application for researchers, students, academics, analysts and consultants.
+
+Deep research, literature reviews, research writing, evidence discovery and data analysis.
+
+
+Pillar 02
+AI Knowledge Infrastructure
+The underlying intelligence engine for organisations and institutions.
+
+Knowledge graphs, institutional repositories, private RAG, data pipelines and autonomous intelligence.
+
+
+Pillar 03
+AI Compute Infrastructure
+The computational backbone powering advanced research.
+
+GPU compute, model hosting, inference, AI model orchestration and specialised research workloads.
+
+
+This creates three potential commercial markets: individual research software, institutional intelligence infrastructure and enterprise AI compute services.
+
+One particularly important architectural decision: If you intend to operate dedicated AI hardware, design the compute layer as a separate infrastructure service with its own APIs, scheduling, security and billing. This allows the research platform to consume your own compute while also supporting external AI providers.
+6. Recommended first development milestone
+I would not start by building all 12 modules. Start with a functioning research pipeline:
+First working research pipeline
+1. Research question
+   
+   User submits a complex research question.
+2. Research planning
+   
+   AI decomposes the question into research objectives and sub-questions.
+3. Source discovery
+   
+   System searches academic publications, reports and institutional sources.
+4. Evidence extraction
+   
+   Documents are processed, indexed and ranked.
+5. Multi-agent investigation
+   
+   Specialised agents analyse and independently verify the evidence.
+6. Research synthesis
+   
+   Findings are consolidated with citations, limitations and contradictions.
+7. Final research report
+   
+   Generate an exportable, professionally structured research document.
+Initial MVP target
+A complete, traceable, evidence-backed research workflow.
+
+My recommendation: Make research integrity, source coverage, evidence traceability and autonomous research execution your core competitive advantages. The AI models themselves will become increasingly commoditised; your proprietary knowledge infrastructure, research workflows, data relationships and institutional integrations are what can create lasting value.
