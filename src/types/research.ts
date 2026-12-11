@@ -290,6 +290,14 @@ export interface CountryObservatoryProfile {
   };
 }
 
+export type ReaderFontSize = 'sm' | 'md' | 'lg' | 'xl';
+export type ReaderLineSpacing = 'compact' | 'standard' | 'relaxed' | 'loose';
+
+export interface ReaderTypographySettings {
+  fontSize: ReaderFontSize;
+  lineSpacing: ReaderLineSpacing;
+}
+
 export type WorkspaceView =
   | 'command_centre'
   | 'discover'

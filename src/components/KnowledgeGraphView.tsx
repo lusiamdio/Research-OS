@@ -184,7 +184,7 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
         <div className="xl:col-span-8 overflow-hidden">
           <svg
             viewBox="0 0 820 520"
-            className="w-full h-[500px] select-none"
+            className="w-full h-[500px] xl:h-[620px] select-none"
             role="img"
             aria-label="Extracted Knowledge Graph"
           >

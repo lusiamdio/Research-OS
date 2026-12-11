@@ -1,21 +1,38 @@
 import React, { useState } from 'react';
-import { Download, ExternalLink, FileText, Printer, ShieldCheck } from 'lucide-react';
+import {
+  Braces,
+  BookMarked,
+  Download,
+  ExternalLink,
+  FileText,
+  Printer,
+  ShieldCheck,
+} from 'lucide-react';
 import type {
   CitationFormat,
+  ReaderTypographySettings,
   ResearchDossier,
   WorkspaceView,
 } from '../types/research';
 import {
   downloadTextFile,
   epistemicLabel,
+  exportDossierBibtex,
+  exportDossierJsonBundle,
   exportDossierMarkdown,
   formatCitation,
 } from '../utils/citations';
+import {
+  ReaderTypographyControls,
+  getReaderProseClasses,
+} from './ReaderTypographyControls';
 
 interface ResearchStudioViewProps {
   activeDossier: ResearchDossier | null;
   citationFormat: CitationFormat;
   onChangeCitationFormat: (fmt: CitationFormat) => void;
+  typography: ReaderTypographySettings;
+  onChangeTypography: (next: ReaderTypographySettings) => void;
   onUpdateDossier: (updated: ResearchDossier) => void;
   onNavigate: (view: WorkspaceView) => void;
 }
@@ -26,6 +43,8 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
   activeDossier,
   citationFormat,
   onChangeCitationFormat,
+  typography,
+  onChangeTypography,
   onUpdateDossier,
   onNavigate,
 }) => {
@@ -35,7 +54,7 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
 
   if (!activeDossier) {
     return (
-      <div className="py-16 text-center space-y-3">
+      <div className="w-full py-16 text-center space-y-3">
         <FileText className="w-8 h-8 text-slate-300 dark:text-slate-700 mx-auto" />
         <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
           Research Writing & Evidence Studio
@@ -59,6 +78,8 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
     activeDossier.claims[0] ||
     null;
 
+  const proseClasses = getReaderProseClasses(typography);
+
   const handleSaveSummary = () => {
     onUpdateDossier({
       ...activeDossier,
@@ -72,9 +93,27 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
     downloadTextFile(`research-os-report-${activeDossier.id}.md`, md);
   };
 
+  const handleExportJson = () => {
+    const json = exportDossierJsonBundle(activeDossier, citationFormat);
+    downloadTextFile(
+      `research-os-dossier-${activeDossier.id}.json`,
+      json,
+      'application/json;charset=utf-8'
+    );
+  };
+
+  const handleExportBibtex = () => {
+    const bib = exportDossierBibtex(activeDossier);
+    downloadTextFile(
+      `research-os-citations-${activeDossier.id}.bib`,
+      bib,
+      'application/x-bibtex;charset=utf-8'
+    );
+  };
+
   return (
-    <div className="space-y-10">
-      <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 print:hidden">
+    <div className="w-full space-y-10">
+      <section className="flex flex-col xl:flex-row xl:items-end justify-between gap-4 print:hidden">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
             Research Writing & Citation Studio
@@ -84,14 +123,19 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-5 text-xs">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-3 text-xs">
+          <ReaderTypographyControls
+            value={typography}
+            onChange={onChangeTypography}
+          />
+
           <div className="flex items-center gap-3">
             {CITATION_FORMATS.map((fmt) => (
               <button
                 key={fmt}
                 type="button"
                 onClick={() => onChangeCitationFormat(fmt)}
-                className={`font-medium transition-colors ${
+                className={`font-medium transition-colors whitespace-nowrap shrink-0 ${
                   citationFormat === fmt
                     ? 'text-blue-700 dark:text-blue-400 font-semibold'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
@@ -105,7 +149,7 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
           <button
             type="button"
             onClick={handleExportMd}
-            className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
             Export Markdown
@@ -113,8 +157,26 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
 
           <button
             type="button"
+            onClick={handleExportJson}
+            className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
+          >
+            <Braces className="w-3.5 h-3.5" />
+            Export JSON
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportBibtex}
+            className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
+          >
+            <BookMarked className="w-3.5 h-3.5" />
+            Export BibTeX
+          </button>
+
+          <button
+            type="button"
             onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0"
           >
             <Printer className="w-3.5 h-3.5" />
             Print / PDF
@@ -181,7 +243,9 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
                 className="w-full rounded-xl bg-slate-100/70 dark:bg-slate-900/60 p-4 text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
               />
             ) : (
-              <p className="text-base leading-7 text-slate-800 dark:text-slate-200 font-serif-editorial">
+              <p
+                className={`${proseClasses} text-slate-800 dark:text-slate-200 font-serif-editorial transition-[font-size,line-height] duration-150`}
+              >
                 {activeDossier.executiveSummary}
               </p>
             )}
@@ -207,7 +271,9 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
                   </span>
                 )}
               </div>
-              <p className="text-base leading-7 text-slate-800 dark:text-slate-200 font-serif-editorial whitespace-pre-line">
+              <p
+                className={`${proseClasses} text-slate-800 dark:text-slate-200 font-serif-editorial whitespace-pre-line transition-[font-size,line-height] duration-150`}
+              >
                 {sec.content}
               </p>
             </section>
@@ -217,7 +283,7 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               References ({citationFormat})
             </h3>
-            <ol className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
+            <ol className="space-y-2.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
               {activeDossier.sources.map((src) => (
                 <li key={src.id} className="flex gap-3">
                   <span className="font-mono-tabular text-slate-400 shrink-0">

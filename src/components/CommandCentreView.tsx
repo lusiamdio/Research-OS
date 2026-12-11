@@ -2,7 +2,9 @@ import React, { useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  BookMarked,
   BookOpen,
+  Braces,
   CheckCircle2,
   Clock,
   Compass,
@@ -22,6 +24,7 @@ import type {
   AgentTrace,
   CitationFormat,
   EpistemicClassification,
+  ReaderTypographySettings,
   ResearchDossier,
   ResearchMethodology,
   ResearchSource,
@@ -31,9 +34,15 @@ import type {
 import {
   downloadTextFile,
   epistemicLabel,
+  exportDossierBibtex,
+  exportDossierJsonBundle,
   exportDossierMarkdown,
   formatCitation,
 } from '../utils/citations';
+import {
+  ReaderTypographyControls,
+  getReaderProseClasses,
+} from './ReaderTypographyControls';
 
 interface CommandCentreViewProps {
   activeDossier: ResearchDossier | null;
@@ -47,6 +56,8 @@ interface CommandCentreViewProps {
   }) => void;
   onNavigate: (view: WorkspaceView) => void;
   citationFormat: CitationFormat;
+  typography: ReaderTypographySettings;
+  onChangeTypography: (next: ReaderTypographySettings) => void;
 }
 
 const METHODOLOGY_OPTIONS: { value: ResearchMethodology; label: string }[] = [
@@ -134,6 +145,8 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
   onStartResearch,
   onNavigate,
   citationFormat,
+  typography,
+  onChangeTypography,
 }) => {
   const [question, setQuestion] = useState(activeDossier?.question || '');
   const [methodology, setMethodology] = useState<ResearchMethodology>(
@@ -182,6 +195,28 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
     );
   };
 
+  const handleExportJson = () => {
+    if (!activeDossier) return;
+    const json = exportDossierJsonBundle(activeDossier, citationFormat);
+    downloadTextFile(
+      `research-os-dossier-${activeDossier.id}.json`,
+      json,
+      'application/json;charset=utf-8'
+    );
+  };
+
+  const handleExportBibtex = () => {
+    if (!activeDossier) return;
+    const bib = exportDossierBibtex(activeDossier);
+    downloadTextFile(
+      `research-os-citations-${activeDossier.id}.bib`,
+      bib,
+      'application/x-bibtex;charset=utf-8'
+    );
+  };
+
+  const proseClasses = getReaderProseClasses(typography);
+
   const handleInspectSectionClaim = (
     linkedClaimIds?: string[],
     citedSourceIds?: string[]
@@ -196,9 +231,9 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
   };
 
   return (
-    <div className="space-y-12">
+    <div className="w-full space-y-12">
       {/* Research Question Composer */}
-      <section className="max-w-4xl space-y-5">
+      <section className="w-full space-y-5">
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
@@ -345,26 +380,45 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                 ) : null}
               </div>
 
-              <div className="flex items-center gap-4 text-xs">
+              <div className="flex flex-wrap items-center gap-4 text-xs">
                 {activeDossier.knowledgeGraph.nodes.length > 0 && (
                   <button
                     type="button"
                     onClick={() => onNavigate('knowledge_graph')}
-                    className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
                   >
                     <Network className="w-3.5 h-3.5" />
                     Graph ({activeDossier.knowledgeGraph.nodes.length})
                   </button>
                 )}
-                {activeDossier.status === 'completed' && (
-                  <button
-                    type="button"
-                    onClick={handleExportMarkdown}
-                    className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Export Markdown
-                  </button>
+                {(activeDossier.status === 'completed' ||
+                  activeDossier.sources.length > 0) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleExportMarkdown}
+                      className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Export Markdown
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportJson}
+                      className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
+                    >
+                      <Braces className="w-3.5 h-3.5" />
+                      Export JSON
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportBibtex}
+                      className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap shrink-0"
+                    >
+                      <BookMarked className="w-3.5 h-3.5" />
+                      Export BibTeX
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -477,16 +531,22 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                   ))}
                 </div>
 
-                {activeDossier.status === 'completed' && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('research_studio')}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
-                  >
-                    Open Studio
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-4">
+                  <ReaderTypographyControls
+                    value={typography}
+                    onChange={onChangeTypography}
+                  />
+                  {activeDossier.status === 'completed' && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('research_studio')}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      Open Studio
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
 
               {activeTab === 'synthesis' && (
@@ -520,7 +580,9 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                         <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                           Executive Summary
                         </h3>
-                        <p className="text-base leading-7 text-slate-800 dark:text-slate-200 font-serif-editorial">
+                        <p
+                          className={`${proseClasses} text-slate-800 dark:text-slate-200 font-serif-editorial transition-[font-size,line-height] duration-150`}
+                        >
                           {activeDossier.executiveSummary}
                         </p>
                       </div>
@@ -544,7 +606,9 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                               Trace Evidence
                             </span>
                           </div>
-                          <p className="text-base leading-7 text-slate-700 dark:text-slate-300 font-serif-editorial whitespace-pre-line">
+                          <p
+                            className={`${proseClasses} text-slate-700 dark:text-slate-300 font-serif-editorial whitespace-pre-line transition-[font-size,line-height] duration-150`}
+                          >
                             {sec.content}
                           </p>
                           <div
@@ -600,9 +664,9 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                             {activeDossier.policyImplications.map((imp, idx) => (
                               <li
                                 key={idx}
-                                className="text-sm leading-relaxed text-slate-700 dark:text-slate-300 flex items-start gap-3"
+                                className={`${proseClasses} text-slate-700 dark:text-slate-300 font-serif-editorial flex items-start gap-3 transition-[font-size,line-height] duration-150`}
                               >
-                                <span className="font-mono-tabular text-xs text-slate-400 mt-0.5">
+                                <span className="font-mono-tabular text-xs text-slate-400 mt-1.5 shrink-0">
                                   0{idx + 1}.
                                 </span>
                                 <span>{imp}</span>

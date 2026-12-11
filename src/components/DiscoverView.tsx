@@ -143,7 +143,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
   };
 
   return (
-    <div className="space-y-10 max-w-5xl">
+    <div className="w-full space-y-10">
       <section className="space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
           <div>
@@ -323,7 +323,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
               Inferred from retrieved federated coverage; verify against specialized archives before claiming absolute novelty.
             </p>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-8">
             {candidateGaps.map((gap) => (
               <div key={gap.id} className="space-y-2">
                 <div className="flex items-center justify-between text-xs font-mono-tabular">
@@ -376,7 +376,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
       )}
 
       {sortedResults.length > 0 && (
-        <section className="space-y-8">
+        <section className="grid grid-cols-1 xl:grid-cols-2 gap-x-12 gap-y-8">
           {sortedResults.map((src) => {
             const isSaved = savedIds.has(src.id);
             return (

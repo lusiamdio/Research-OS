@@ -125,6 +125,181 @@ export function exportDossierMarkdown(
   return lines.join('\n');
 }
 
+function escapeBibtexValue(value: string): string {
+  return value
+    .replace(/\\/g, '\\textbackslash{}')
+    .replace(/([&%$#_{}])/g, '\\$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildBibtexKey(source: ResearchSource, index: number): string {
+  const firstAuthor = source.authors[0] || 'research';
+  const lastToken =
+    firstAuthor
+      .split(',')[0]
+      .trim()
+      .split(/\s+/)
+      .pop() || 'author';
+  const cleanAuthor = lastToken.toLowerCase().replace(/[^a-z0-9]/g, '') || 'src';
+  const year = source.year ? String(source.year) : 'nd';
+  const suffix = source.id.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return `${cleanAuthor}${year}_${suffix || index + 1}`;
+}
+
+function inferBibtexType(source: ResearchSource): string {
+  if (source.origin === 'openalex' || source.origin === 'crossref') {
+    const v = source.venue.toLowerCase();
+    if (v.includes('proceedings') || v.includes('conference') || v.includes('workshop')) {
+      return 'inproceedings';
+    }
+    return 'article';
+  }
+  if (source.origin === 'arxiv') {
+    return 'misc';
+  }
+  if (source.origin === 'library_document') {
+    return 'techreport';
+  }
+  return 'misc';
+}
+
+export function formatBibtexEntry(
+  source: ResearchSource,
+  index = 0
+): string {
+  const entryType = inferBibtexType(source);
+  const key = buildBibtexKey(source, index);
+  const authors =
+    source.authors.length > 0
+      ? source.authors.map(escapeBibtexValue).join(' and ')
+      : 'Unknown Author';
+
+  const fields: Array<[string, string]> = [
+    ['author', authors],
+    ['title', `{${escapeBibtexValue(source.title)}}`],
+  ];
+
+  if (source.year) {
+    fields.push(['year', String(source.year)]);
+  }
+
+  if (entryType === 'article') {
+    fields.push(['journal', escapeBibtexValue(source.venue || 'Scholarly Journal')]);
+  } else if (entryType === 'inproceedings') {
+    fields.push(['booktitle', escapeBibtexValue(source.venue || 'Proceedings')]);
+  } else if (entryType === 'techreport') {
+    fields.push(['institution', escapeBibtexValue(source.venue || 'Institutional Repository')]);
+  } else {
+    fields.push(['howpublished', escapeBibtexValue(source.venue || source.url)]);
+  }
+
+  if (source.doi) {
+    fields.push(['doi', escapeBibtexValue(source.doi)]);
+  }
+  if (source.url) {
+    fields.push(['url', source.url.trim()]);
+  }
+  if (source.abstract) {
+    fields.push(['abstract', escapeBibtexValue(source.abstract.slice(0, 1200))]);
+  }
+  fields.push([
+    'note',
+    escapeBibtexValue(
+      `Source ID: ${source.id}; Origin: ${source.origin}; Retrieved: ${source.retrievedAt.slice(0, 10)}`
+    ),
+  ]);
+
+  const body = fields
+    .map(([k, v]) => `  ${k} = {${v}}`)
+    .join(',\n');
+
+  return `@${entryType}{${key},\n${body}\n}`;
+}
+
+export function exportDossierBibtex(dossier: ResearchDossier): string {
+  const header = [
+    `% Research OS — BibTeX Citation Bundle`,
+    `% Investigation: ${dossier.question.replace(/\s+/g, ' ').trim()}`,
+    `% Dossier ID: ${dossier.id}`,
+    `% Methodology: ${dossier.methodology}`,
+    `% Exported: ${new Date().toISOString()}`,
+    `% Sources: ${dossier.sources.length}`,
+    '',
+  ].join('\n');
+
+  if (dossier.sources.length === 0) {
+    return `${header}% No citations attached to this dossier.\n`;
+  }
+
+  const entries = dossier.sources.map((src, idx) =>
+    formatBibtexEntry(src, idx)
+  );
+  return `${header}${entries.join('\n\n')}\n`;
+}
+
+export function exportDossierJsonBundle(
+  dossier: ResearchDossier,
+  citationFormat: CitationFormat
+): string {
+  const citations = dossier.sources.map((src, idx) => ({
+    id: src.id,
+    citeKey: buildBibtexKey(src, idx),
+    formattedCitation: formatCitation(src, citationFormat),
+    bibtex: formatBibtexEntry(src, idx),
+    metadata: {
+      title: src.title,
+      originalTitle: src.originalTitle ?? null,
+      language: src.language ?? 'en',
+      authors: src.authors,
+      year: src.year,
+      venue: src.venue,
+      doi: src.doi ?? null,
+      url: src.url,
+      origin: src.origin,
+      citationCount: src.citationCount ?? null,
+      openAccess: src.openAccess ?? null,
+      isAfricanContext: src.isAfricanContext,
+      relevanceScore: src.relevanceScore,
+      retrievedAt: src.retrievedAt,
+      abstract: src.abstract,
+    },
+  }));
+
+  const bundle = {
+    schemaVersion: '1.0.0',
+    platform: 'Research OS',
+    exportedAt: new Date().toISOString(),
+    citationFormat,
+    dossier: {
+      id: dossier.id,
+      question: dossier.question,
+      methodology: dossier.methodology,
+      africaFirst: dossier.africaFirst,
+      councilMode: Boolean(dossier.councilMode),
+      multilingual: Boolean(dossier.multilingual),
+      status: dossier.status,
+      createdAt: dossier.createdAt,
+      completedAt: dossier.completedAt ?? null,
+      plan: dossier.plan ?? null,
+      executiveSummary: dossier.executiveSummary,
+      sections: dossier.sections,
+      policyImplications: dossier.policyImplications,
+      councilReports: dossier.councilReports ?? [],
+      debatePoints: dossier.debatePoints ?? [],
+      candidateGaps: dossier.candidateGaps ?? [],
+      claims: dossier.claims,
+      contradictionsAndGaps: dossier.contradictionsAndGaps,
+      knowledgeGraph: dossier.knowledgeGraph,
+      qualityMetrics: dossier.qualityMetrics,
+    },
+    citations,
+    bibtexBundle: exportDossierBibtex(dossier),
+  };
+
+  return JSON.stringify(bundle, null, 2);
+}
+
 export function downloadTextFile(
   filename: string,
   content: string,

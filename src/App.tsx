@@ -18,6 +18,7 @@ import type {
   CitationFormat,
   DatasetRecord,
   LibraryDocument,
+  ReaderTypographySettings,
   ResearchDossier,
   ResearchMethodology,
   WorkspaceView,
@@ -37,6 +38,7 @@ const STORAGE_KEYS = {
   library: 'meridian_library_v1',
   datasets: 'meridian_datasets_v1',
   theme: 'meridian_theme_v1',
+  typography: 'research_os_typography_v1',
 };
 
 const NAV_ITEMS: {
@@ -90,6 +92,12 @@ export default function App() {
     loadJsonStorage<DatasetRecord[]>(STORAGE_KEYS.datasets, [])
   );
   const [citationFormat, setCitationFormat] = useState<CitationFormat>('APA');
+  const [typography, setTypography] = useState<ReaderTypographySettings>(() =>
+    loadJsonStorage<ReaderTypographySettings>(STORAGE_KEYS.typography, {
+      fontSize: 'md',
+      lineSpacing: 'standard',
+    })
+  );
   const [isRunning, setIsRunning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -136,6 +144,14 @@ export default function App() {
       // ignore
     }
   }, [datasets]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.typography, JSON.stringify(typography));
+    } catch {
+      // ignore
+    }
+  }, [typography]);
 
   const handleStartResearch = async (params: {
     question: string;
@@ -293,9 +309,9 @@ export default function App() {
   const currentNav = NAV_ITEMS.find((n) => n.id === view);
 
   return (
-    <div className="min-h-screen bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="min-h-screen w-full bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Borderless Top Bar */}
-      <header className="h-14 px-6 flex items-center justify-between gap-8 print:hidden">
+      <header className="w-full h-14 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-8 print:hidden">
         <div className="flex items-center gap-4 min-w-0">
           <button
             type="button"
@@ -401,9 +417,9 @@ export default function App() {
         </aside>
       )}
 
-      {/* Main Seamless Borderless Research Viewport */}
+      {/* Main Seamless Borderless Full-Width Viewport */}
       <main
-        className={`w-full max-w-[1380px] mx-auto px-6 py-6 transition-[padding] duration-200 ${
+        className={`w-full px-4 sm:px-6 lg:px-8 py-5 transition-[padding] duration-200 ${
           menuOpen ? 'lg:pl-56' : ''
         }`}
       >
@@ -415,6 +431,8 @@ export default function App() {
             onStartResearch={handleStartResearch}
             onNavigate={setView}
             citationFormat={citationFormat}
+            typography={typography}
+            onChangeTypography={setTypography}
           />
         )}
 
@@ -450,6 +468,8 @@ export default function App() {
             activeDossier={activeDossier}
             citationFormat={citationFormat}
             onChangeCitationFormat={setCitationFormat}
+            typography={typography}
+            onChangeTypography={setTypography}
             onUpdateDossier={handleUpdateDossier}
             onNavigate={setView}
           />
