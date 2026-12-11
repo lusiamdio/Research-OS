@@ -67,6 +67,9 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   onAuthenticated,
   initialUserForOnboarding = null,
 }) => {
+  const [showIntro, setShowIntro] = useState<boolean>(
+    !initialUserForOnboarding
+  );
   const [gatewayMode, setGatewayMode] = useState<
     'login' | 'signup' | 'forgot' | 'mfa' | 'sso_prompt' | 'onboarding'
   >(initialUserForOnboarding ? 'onboarding' : 'login');
@@ -113,11 +116,10 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
 
   // Federated identity modal/subpanel state
   const [ssoProvider, setSsoProvider] = useState<
-    'google' | 'microsoft' | 'institutional_sso' | 'orcid'
+    'institutional_sso' | 'orcid'
   >('institutional_sso');
   const [ssoEmail, setSsoEmail] = useState('');
   const [ssoName, setSsoName] = useState('');
-  const [ssoOrg, setSsoOrg] = useState('');
   const [ssoOrcid, setSsoOrcid] = useState('');
   const [ssoOrcidVerifiedName, setSsoOrcidVerifiedName] = useState('');
 
@@ -153,6 +155,14 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!showIntro) return;
+    const timer = window.setTimeout(() => {
+      setShowIntro(false);
+    }, 10000);
+    return () => window.clearTimeout(timer);
+  }, [showIntro]);
 
   useEffect(() => {
     fetch('/api/auth/status')
@@ -350,7 +360,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
           provider: ssoProvider,
           email: ssoEmail.trim() || undefined,
           fullName: ssoName.trim() || undefined,
-          organisation: ssoOrg.trim() || undefined,
           domain: ssoProvider === 'institutional_sso' ? instDomain : undefined,
           orcidId: ssoProvider === 'orcid' ? ssoOrcid.trim() : undefined,
           orcidVerifiedName:
@@ -458,13 +467,47 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     }
   };
 
-  const openSsoPrompt = (
-    provider: 'google' | 'microsoft' | 'institutional_sso' | 'orcid'
-  ) => {
+  const openSsoPrompt = (provider: 'institutional_sso' | 'orcid') => {
     setErrorMsg(null);
     setSsoProvider(provider);
     setGatewayMode('sso_prompt');
   };
+
+  if (showIntro) {
+    return (
+      <div className="min-h-screen w-full relative bg-[#101D32] text-[#F5F6F8] flex flex-col justify-between p-8 sm:p-12 lg:p-16 overflow-hidden">
+        <ResearchNetworkCanvas />
+
+        <div className="relative z-10 flex items-center justify-between gap-6">
+          <span className="text-lg font-bold tracking-tight text-[#F5F6F8] whitespace-nowrap">
+            Research OS
+          </span>
+        </div>
+
+        <div className="relative z-10 my-auto py-12 max-w-3xl">
+          <p className="font-serif-editorial text-2xl sm:text-3xl lg:text-[2.35rem] text-[#F5F6F8] leading-[1.3] text-balance">
+            An integrated AI research environment designed to help researchers,
+            universities and institutions discover knowledge, verify evidence
+            and accelerate scientific progress.
+          </p>
+        </div>
+
+        <div className="relative z-10 flex items-center justify-between gap-4">
+          <span className="text-xs text-slate-400">
+            Preparing authentication gateway...
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowIntro(false)}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D5B46B] hover:underline whitespace-nowrap"
+          >
+            Continue
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen w-full flex flex-col lg:flex-row bg-[#F5F6F8] text-[#101D32]">
@@ -478,14 +521,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
               Research OS
             </span>
           </div>
-        </div>
-
-        <div className="relative z-10 my-auto py-12 max-w-xl">
-          <p className="font-serif-editorial text-xl sm:text-2xl text-slate-200 leading-relaxed">
-            An integrated AI research environment designed to help researchers,
-            universities and institutions discover knowledge, verify evidence
-            and accelerate scientific progress.
-          </p>
         </div>
 
         <div aria-hidden="true" />
@@ -791,18 +826,12 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                 <div className="text-xs font-semibold uppercase tracking-[0.12em] text-[#4776A8]">
                   {ssoProvider === 'institutional_sso'
                     ? 'Institutional Single Sign-On'
-                    : ssoProvider === 'orcid'
-                      ? 'ORCID Academic Identity'
-                      : ssoProvider === 'google'
-                        ? 'Google Workspace Identity'
-                        : 'Microsoft Entra Institutional Identity'}
+                    : 'ORCID Academic Identity'}
                 </div>
                 <h2 className="font-serif-editorial text-2xl font-semibold text-[#101D32]">
                   {ssoProvider === 'orcid'
                     ? 'Connect with ORCID iD.'
-                    : ssoProvider === 'institutional_sso'
-                      ? 'Select your institution.'
-                      : 'Confirm research identity.'}
+                    : 'Select your institution.'}
                 </h2>
               </div>
 
@@ -876,49 +905,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                       Verified ORCID Scholar: {ssoOrcidVerifiedName}
                     </div>
                   )}
-                </div>
-              )}
-
-              {(ssoProvider === 'google' || ssoProvider === 'microsoft') && (
-                <div className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Full name
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={ssoName}
-                      onChange={(e) => setSsoName(e.target.value)}
-                      placeholder="Dr. Amina Mensah"
-                      className="w-full bg-white px-3.5 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Account email
-                    </label>
-                    <input
-                      type="email"
-                      required
-                      value={ssoEmail}
-                      onChange={(e) => setSsoEmail(e.target.value)}
-                      placeholder="amina.mensah@university.edu"
-                      className="w-full bg-white px-3.5 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Organisation
-                    </label>
-                    <input
-                      type="text"
-                      value={ssoOrg}
-                      onChange={(e) => setSsoOrg(e.target.value)}
-                      placeholder="University / Research Institute"
-                      className="w-full bg-white px-3.5 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                    />
-                  </div>
                 </div>
               )}
 
@@ -1335,25 +1321,11 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                       <div className="grid grid-cols-2 gap-3 text-xs">
                         <button
                           type="button"
-                          onClick={() => openSsoPrompt('google')}
-                          className="px-3.5 py-2.5 bg-white hover:bg-slate-100 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
-                        >
-                          Continue with Google
-                        </button>
-                        <button
-                          type="button"
                           onClick={() => openSsoPrompt('institutional_sso')}
                           className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 bg-white hover:bg-slate-100 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
                         >
                           <Building2 className="w-3.5 h-3.5 text-[#4776A8]" />
                           Institutional SSO
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openSsoPrompt('microsoft')}
-                          className="px-3.5 py-2.5 bg-white hover:bg-slate-100 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
-                        >
-                          Microsoft Account
                         </button>
                         <button
                           type="button"
