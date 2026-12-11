@@ -12,6 +12,7 @@ import type {
   CitationFormat,
   ReaderTypographySettings,
   ResearchDossier,
+  UserProfile,
   WorkspaceView,
 } from '../types/research';
 import {
@@ -21,6 +22,7 @@ import {
   exportDossierJsonBundle,
   exportDossierMarkdown,
   formatCitation,
+  type ScholarAttribution,
 } from '../utils/citations';
 import {
   ReaderTypographyControls,
@@ -35,6 +37,9 @@ interface ResearchStudioViewProps {
   onChangeTypography: (next: ReaderTypographySettings) => void;
   onUpdateDossier: (updated: ResearchDossier) => void;
   onNavigate: (view: WorkspaceView) => void;
+  currentUser: UserProfile;
+  enforceOrcidForPublish: boolean;
+  onRequestOrcidLink: () => void;
 }
 
 const CITATION_FORMATS: CitationFormat[] = ['APA', 'Harvard', 'Chicago', 'IEEE'];
@@ -47,10 +52,18 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
   onChangeTypography,
   onUpdateDossier,
   onNavigate,
+  currentUser,
+  enforceOrcidForPublish,
+  onRequestOrcidLink,
 }) => {
   const [editingSummary, setEditingSummary] = useState(false);
   const [summaryDraft, setSummaryDraft] = useState('');
+  const [editingSectionIdx, setEditingSectionIdx] = useState<number | null>(null);
+  const [sectionHeadingDraft, setSectionHeadingDraft] = useState('');
+  const [sectionContentDraft, setSectionContentDraft] = useState('');
   const [inspectedClaimId, setInspectedClaimId] = useState<string | null>(null);
+  const [inspectedSourceId, setInspectedSourceId] = useState<string | null>(null);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   if (!activeDossier) {
     return (
@@ -73,10 +86,15 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
     );
   }
 
-  const inspectedClaim =
-    activeDossier.claims.find((c) => c.id === inspectedClaimId) ||
-    activeDossier.claims[0] ||
-    null;
+  const inspectedSource = inspectedSourceId
+    ? activeDossier.sources.find((s) => s.id === inspectedSourceId) || null
+    : null;
+
+  const inspectedClaim = !inspectedSource
+    ? activeDossier.claims.find((c) => c.id === inspectedClaimId) ||
+      activeDossier.claims[0] ||
+      null
+    : null;
 
   const proseClasses = getReaderProseClasses(typography);
 
@@ -88,27 +106,80 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
     setEditingSummary(false);
   };
 
+  const handleSaveSection = (idx: number) => {
+    const nextSections = activeDossier.sections.map((s, i) =>
+      i === idx
+        ? {
+            ...s,
+            heading: sectionHeadingDraft.trim() || s.heading,
+            content: sectionContentDraft,
+          }
+        : s
+    );
+    onUpdateDossier({
+      ...activeDossier,
+      sections: nextSections,
+    });
+    setEditingSectionIdx(null);
+  };
+
+  const scholarAttribution: ScholarAttribution = {
+    fullName: currentUser.fullName,
+    organisation: currentUser.organisation,
+    orcidId: currentUser.orcidId,
+    orcidVerifiedName: currentUser.orcidVerifiedName,
+  };
+
+  const canPublishExport = !enforceOrcidForPublish || Boolean(currentUser.orcidId);
+
+  const ensureOrcidForExport = (): boolean => {
+    if (canPublishExport) {
+      setExportNotice(null);
+      return true;
+    }
+    setExportNotice(
+      'Publication export policy requires a verified ORCID iD. Link your personal ORCID iD in the sidebar before exporting or printing.'
+    );
+    return false;
+  };
+
   const handleExportMd = () => {
-    const md = exportDossierMarkdown(activeDossier, citationFormat);
-    downloadTextFile(`research-os-report-${activeDossier.id}.md`, md);
+    if (!ensureOrcidForExport()) return;
+    const md = exportDossierMarkdown(
+      activeDossier,
+      citationFormat,
+      scholarAttribution
+    );
+    downloadTextFile(`silacia-report-${activeDossier.id}.md`, md);
   };
 
   const handleExportJson = () => {
-    const json = exportDossierJsonBundle(activeDossier, citationFormat);
+    if (!ensureOrcidForExport()) return;
+    const json = exportDossierJsonBundle(
+      activeDossier,
+      citationFormat,
+      scholarAttribution
+    );
     downloadTextFile(
-      `research-os-dossier-${activeDossier.id}.json`,
+      `silacia-dossier-${activeDossier.id}.json`,
       json,
       'application/json;charset=utf-8'
     );
   };
 
   const handleExportBibtex = () => {
-    const bib = exportDossierBibtex(activeDossier);
+    if (!ensureOrcidForExport()) return;
+    const bib = exportDossierBibtex(activeDossier, scholarAttribution);
     downloadTextFile(
-      `research-os-citations-${activeDossier.id}.bib`,
+      `silacia-citations-${activeDossier.id}.bib`,
       bib,
       'application/x-bibtex;charset=utf-8'
     );
+  };
+
+  const handlePrint = () => {
+    if (!ensureOrcidForExport()) return;
+    window.print();
   };
 
   return (
@@ -175,7 +246,7 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
 
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={handlePrint}
             className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0"
           >
             <Printer className="w-3.5 h-3.5" />
@@ -184,11 +255,27 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
         </div>
       </section>
 
+      {exportNotice && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-2.5 rounded-lg print:hidden"
+        >
+          <span>{exportNotice}</span>
+          <button
+            type="button"
+            onClick={onRequestOrcidLink}
+            className="font-semibold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+          >
+            Link ORCID iD
+          </button>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-12 items-start">
         <article className="xl:col-span-8 space-y-8">
           <header className="space-y-3">
             <div className="text-xs text-slate-400 dark:text-slate-500">
-              Research OS Dossier · {activeDossier.methodology.replace(/_/g, ' ')} ·{' '}
+              SILACIA Dossier · {activeDossier.methodology.replace(/_/g, ' ')} ·{' '}
               {activeDossier.africaFirst ? 'Africa-First & Global Scope' : 'Global Scope'}
             </div>
             <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100 leading-snug text-balance">
@@ -196,6 +283,13 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
             </h2>
             <div className="text-xs font-mono-tabular text-slate-400 dark:text-slate-500">
               Sources: {activeDossier.sources.length} · Audited Claims: {activeDossier.claims.length} · Format: {citationFormat}
+              {typeof activeDossier.tokenCost === 'number'
+                ? ` · ${
+                    activeDossier.tokenCost === 0
+                      ? 'Admin Exempt'
+                      : `Cost: ${activeDossier.tokenCost} tokens`
+                  }`
+                : ''}
             </div>
           </header>
 
@@ -255,27 +349,120 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
             <section
               key={idx}
               onClick={() => {
+                if (editingSectionIdx === idx) return;
                 if (sec.linkedClaimIds && sec.linkedClaimIds.length > 0) {
+                  setInspectedSourceId(null);
                   setInspectedClaimId(sec.linkedClaimIds[0]);
+                } else if (sec.citedSourceIds.length > 0) {
+                  setInspectedClaimId(null);
+                  setInspectedSourceId(sec.citedSourceIds[0]);
                 }
               }}
               className="space-y-2.5 cursor-pointer group"
             >
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
-                  {idx + 1}. {sec.heading}
-                </h3>
-                {sec.linkedClaimIds && sec.linkedClaimIds.length > 0 && (
-                  <span className="text-xs text-blue-700 dark:text-blue-400 opacity-0 group-hover:opacity-100 transition-opacity print:hidden">
-                    Trace ({sec.linkedClaimIds.join(', ')})
-                  </span>
+                {editingSectionIdx === idx ? (
+                  <input
+                    type="text"
+                    value={sectionHeadingDraft}
+                    onChange={(e) => setSectionHeadingDraft(e.target.value)}
+                    onClick={(e) => e.stopPropagation()}
+                    className="flex-1 rounded-lg bg-slate-100/80 dark:bg-slate-900/70 px-3 py-1.5 text-base font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+                  />
+                ) : (
+                  <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors">
+                    {idx + 1}. {sec.heading}
+                  </h3>
                 )}
+
+                <div
+                  className="flex items-center gap-3 print:hidden shrink-0"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {editingSectionIdx === idx ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleSaveSection(idx)}
+                        className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingSectionIdx(null)}
+                        className="text-xs text-slate-500 hover:underline"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      {sec.linkedClaimIds && sec.linkedClaimIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInspectedSourceId(null);
+                            setInspectedClaimId(sec.linkedClaimIds![0]);
+                          }}
+                          className="text-xs text-blue-700 dark:text-blue-400 opacity-0 group-hover:opacity-100 transition-opacity"
+                        >
+                          Trace ({sec.linkedClaimIds.join(', ')})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingSectionIdx(idx);
+                          setSectionHeadingDraft(sec.heading);
+                          setSectionContentDraft(sec.content);
+                        }}
+                        className="text-xs text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
+                      >
+                        Edit Section
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
-              <p
-                className={`${proseClasses} text-slate-800 dark:text-slate-200 font-serif-editorial whitespace-pre-line transition-[font-size,line-height] duration-150`}
-              >
-                {sec.content}
-              </p>
+
+              {editingSectionIdx === idx ? (
+                <textarea
+                  rows={6}
+                  value={sectionContentDraft}
+                  onChange={(e) => setSectionContentDraft(e.target.value)}
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full rounded-xl bg-slate-100/70 dark:bg-slate-900/60 p-4 text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                />
+              ) : (
+                <p
+                  className={`${proseClasses} text-slate-800 dark:text-slate-200 font-serif-editorial whitespace-pre-line transition-[font-size,line-height] duration-150`}
+                >
+                  {sec.content}
+                </p>
+              )}
+
+              {sec.citedSourceIds.length > 0 && (
+                <div
+                  className="flex flex-wrap items-center gap-2 text-xs text-slate-400 print:hidden"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <span>Sources:</span>
+                  {sec.citedSourceIds.map((sid) => (
+                    <button
+                      key={sid}
+                      type="button"
+                      onClick={() => {
+                        setInspectedClaimId(null);
+                        setInspectedSourceId(sid);
+                      }}
+                      className="font-mono-tabular text-blue-700 dark:text-blue-400 hover:underline"
+                    >
+                      [{sid}]
+                    </button>
+                  ))}
+                </div>
+              )}
             </section>
           ))}
 
@@ -286,9 +473,16 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
             <ol className="space-y-2.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
               {activeDossier.sources.map((src) => (
                 <li key={src.id} className="flex gap-3">
-                  <span className="font-mono-tabular text-slate-400 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInspectedClaimId(null);
+                      setInspectedSourceId(src.id);
+                    }}
+                    className="font-mono-tabular text-blue-700 dark:text-blue-400 hover:underline shrink-0"
+                  >
                     [{src.id}]
-                  </span>
+                  </button>
                   <span className="break-words">{formatCitation(src, citationFormat)}</span>
                 </li>
               ))}
@@ -297,11 +491,24 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
         </article>
 
         <aside className="xl:col-span-4 space-y-5 print:hidden">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-blue-700 dark:text-blue-400" />
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Forensic Evidence Traceability
-            </h3>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {inspectedSource
+                  ? `Source Record · ${inspectedSource.id}`
+                  : 'Forensic Evidence Traceability'}
+              </h3>
+            </div>
+            {inspectedSource && (
+              <button
+                type="button"
+                onClick={() => setInspectedSourceId(null)}
+                className="text-xs text-blue-700 dark:text-blue-400 hover:underline"
+              >
+                Back to Claims
+              </button>
+            )}
           </div>
 
           {activeDossier.claims.length > 0 && (
@@ -310,9 +517,12 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
                 <button
                   key={c.id}
                   type="button"
-                  onClick={() => setInspectedClaimId(c.id)}
+                  onClick={() => {
+                    setInspectedSourceId(null);
+                    setInspectedClaimId(c.id);
+                  }}
                   className={`transition-colors ${
-                    inspectedClaim?.id === c.id
+                    !inspectedSource && inspectedClaim?.id === c.id
                       ? 'text-blue-700 dark:text-blue-400 font-semibold'
                       : 'text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
@@ -323,7 +533,34 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
             </div>
           )}
 
-          {inspectedClaim ? (
+          {inspectedSource ? (
+            <div className="space-y-3 text-xs">
+              <div className="font-mono-tabular text-slate-400">
+                [{inspectedSource.id}] · {inspectedSource.origin} ·{' '}
+                {inspectedSource.year ?? 'n.d.'}
+              </div>
+              <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {inspectedSource.title}
+              </h4>
+              <div className="text-slate-500">
+                {inspectedSource.authors.join(', ')} · {inspectedSource.venue}
+              </div>
+              <p className="text-slate-600 dark:text-slate-300 leading-relaxed font-serif-editorial">
+                {inspectedSource.abstract}
+              </p>
+              {inspectedSource.url.startsWith('http') && (
+                <a
+                  href={inspectedSource.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline"
+                >
+                  Open Original Record
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+            </div>
+          ) : inspectedClaim ? (
             <div className="space-y-4 text-xs">
               <div className="font-semibold text-slate-900 dark:text-slate-100">
                 {epistemicLabel(inspectedClaim.classification)} · {inspectedClaim.confidence} confidence
@@ -376,9 +613,13 @@ export const ResearchStudioView: React.FC<ResearchStudioViewProps> = ({
                   if (!src) return null;
                   return (
                     <div key={sid} className="space-y-0.5">
-                      <div className="font-mono-tabular text-[11px] text-slate-400">
+                      <button
+                        type="button"
+                        onClick={() => setInspectedSourceId(sid)}
+                        className="font-mono-tabular text-[11px] text-blue-700 dark:text-blue-400 hover:underline"
+                      >
                         [{src.id}] · {src.year ?? 'n.d.'} · {src.venue}
-                      </div>
+                      </button>
                       <div className="font-medium text-slate-900 dark:text-slate-100">
                         {src.title}
                       </div>

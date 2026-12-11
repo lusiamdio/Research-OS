@@ -5,6 +5,13 @@ import type {
   ResearchSource,
 } from '../types/research';
 
+export interface ScholarAttribution {
+  fullName: string;
+  organisation: string;
+  orcidId?: string;
+  orcidVerifiedName?: string;
+}
+
 export function formatCitation(
   source: ResearchSource,
   format: CitationFormat
@@ -53,7 +60,8 @@ export function epistemicLabel(c: EpistemicClassification): string {
 
 export function exportDossierMarkdown(
   dossier: ResearchDossier,
-  citationFormat: CitationFormat
+  citationFormat: CitationFormat,
+  attribution?: ScholarAttribution
 ): string {
   const lines: string[] = [];
   lines.push(`# ${dossier.question}`);
@@ -61,6 +69,15 @@ export function exportDossierMarkdown(
   lines.push(
     `Methodology: ${dossier.methodology.replace(/_/g, ' ')} | Scope: ${dossier.africaFirst ? 'Africa-First & Global Comparative' : 'Global'} | Generated: ${dossier.completedAt || dossier.createdAt}`
   );
+  if (attribution) {
+    lines.push(
+      `Investigator: ${attribution.fullName} (${attribution.organisation})${
+        attribution.orcidId
+          ? ` | ORCID: https://orcid.org/${attribution.orcidId}`
+          : ''
+      }`
+    );
+  }
   lines.push('');
   lines.push('## Executive Summary');
   lines.push(dossier.executiveSummary);
@@ -217,13 +234,25 @@ export function formatBibtexEntry(
   return `@${entryType}{${key},\n${body}\n}`;
 }
 
-export function exportDossierBibtex(dossier: ResearchDossier): string {
+export function exportDossierBibtex(
+  dossier: ResearchDossier,
+  attribution?: ScholarAttribution
+): string {
   const header = [
-    `% Research OS — BibTeX Citation Bundle`,
+    `% SILACIA — BibTeX Citation Bundle`,
     `% Investigation: ${dossier.question.replace(/\s+/g, ' ').trim()}`,
     `% Dossier ID: ${dossier.id}`,
     `% Methodology: ${dossier.methodology}`,
     `% Exported: ${new Date().toISOString()}`,
+    ...(attribution
+      ? [
+          `% Investigator: ${attribution.fullName} (${attribution.organisation})${
+            attribution.orcidId
+              ? ` | ORCID: https://orcid.org/${attribution.orcidId}`
+              : ''
+          }`,
+        ]
+      : []),
     `% Sources: ${dossier.sources.length}`,
     '',
   ].join('\n');
@@ -240,7 +269,8 @@ export function exportDossierBibtex(dossier: ResearchDossier): string {
 
 export function exportDossierJsonBundle(
   dossier: ResearchDossier,
-  citationFormat: CitationFormat
+  citationFormat: CitationFormat,
+  attribution?: ScholarAttribution
 ): string {
   const citations = dossier.sources.map((src, idx) => ({
     id: src.id,
@@ -268,9 +298,20 @@ export function exportDossierJsonBundle(
 
   const bundle = {
     schemaVersion: '1.0.0',
-    platform: 'Research OS',
+    platform: 'SILACIA',
     exportedAt: new Date().toISOString(),
     citationFormat,
+    scholarAttribution: attribution
+      ? {
+          fullName: attribution.fullName,
+          organisation: attribution.organisation,
+          orcidId: attribution.orcidId ?? null,
+          orcidVerifiedName: attribution.orcidVerifiedName ?? null,
+          orcidUrl: attribution.orcidId
+            ? `https://orcid.org/${attribution.orcidId}`
+            : null,
+        }
+      : null,
     dossier: {
       id: dossier.id,
       question: dossier.question,
@@ -294,7 +335,7 @@ export function exportDossierJsonBundle(
       qualityMetrics: dossier.qualityMetrics,
     },
     citations,
-    bibtexBundle: exportDossierBibtex(dossier),
+    bibtexBundle: exportDossierBibtex(dossier, attribution),
   };
 
   return JSON.stringify(bundle, null, 2);

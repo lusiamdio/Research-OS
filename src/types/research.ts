@@ -201,6 +201,8 @@ export interface ResearchDossier {
   policyImplications: string[];
   qualityMetrics: ResearchQualityMetrics;
   agentTraces: AgentTrace[];
+  tokenCost?: number;
+  tokenLevelLabel?: string;
   error?: string;
 }
 
@@ -340,8 +342,22 @@ export interface UserProfile {
     | 'microsoft'
     | 'institutional_sso'
     | 'orcid';
+  tokenBalance: number;
+  welcomeBonusGranted?: boolean;
   createdAt: string;
   lastLoginAt: string;
+}
+
+export interface TokenTransaction {
+  id: string;
+  userId: string;
+  kind: 'welcome_grant' | 'purchase' | 'research_spend' | 'admin_adjustment';
+  tokensDelta: number;
+  balanceAfter: number;
+  amountUsdCents?: number | null;
+  referenceId?: string | null;
+  description: string;
+  createdAt: string;
 }
 
 export interface InstitutionSsoDirectory {
@@ -349,6 +365,13 @@ export interface InstitutionSsoDirectory {
   name: string;
   country: string;
   protocol: 'SAML 2.0' | 'OIDC';
+}
+
+export interface PlatformPolicyState {
+  requireInstitutionalMfa: boolean;
+  allowSelfRegistration: boolean;
+  enforceOrcidForPublish: boolean;
+  defaultDataResidency: string;
 }
 
 export type WorkspaceView =

@@ -46,7 +46,12 @@ export type PipelineEvent =
         edges: KnowledgeGraphEdge[];
       };
     }
-  | { type: 'complete'; dossier: ResearchDossier }
+  | {
+      type: 'complete';
+      dossier: ResearchDossier;
+      tokenCost?: number;
+      tokenBalance?: number;
+    }
   | { type: 'error'; message: string };
 
 const INITIAL_TRACES: AgentTrace[] = [

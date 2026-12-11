@@ -1,8 +1,11 @@
 import React, { useState } from 'react';
 import {
+  ChevronDown,
+  ChevronUp,
   FileText,
   FolderOpen,
   Loader2,
+  Play,
   Search,
   Trash2,
   Upload,
@@ -10,30 +13,41 @@ import {
 import type {
   LibraryDocument,
   ResearchDossier,
+  ResearchMethodology,
   WorkspaceView,
 } from '../types/research';
 
 interface KnowledgeLibraryViewProps {
+  sessionToken: string;
   documents: LibraryDocument[];
   dossiers: ResearchDossier[];
   onAddDocument: (doc: LibraryDocument) => void;
   onRemoveDocument: (id: string) => void;
   onOpenDossier: (dossier: ResearchDossier) => void;
   onDeleteDossier: (id: string) => void;
+  onLaunchResearch?: (params: {
+    question: string;
+    methodology: ResearchMethodology;
+    africaFirst: boolean;
+    multilingual: boolean;
+  }) => void;
   onNavigate: (view: WorkspaceView) => void;
 }
 
 export const KnowledgeLibraryView: React.FC<KnowledgeLibraryViewProps> = ({
+  sessionToken,
   documents,
   dossiers,
   onAddDocument,
   onRemoveDocument,
   onOpenDossier,
   onDeleteDossier,
+  onLaunchResearch,
   onNavigate,
 }) => {
   const [collection, setCollection] = useState('Institutional Repository');
   const [searchQuery, setSearchQuery] = useState('');
+  const [expandedDocId, setExpandedDocId] = useState<string | null>(null);
   const [ingesting, setIngesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -70,7 +84,10 @@ export const KnowledgeLibraryView: React.FC<KnowledgeLibraryViewProps> = ({
 
       const res = await fetch('/api/library/ingest', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
         body: JSON.stringify(payload),
       });
       const data = await res.json();
@@ -209,30 +226,87 @@ export const KnowledgeLibraryView: React.FC<KnowledgeLibraryViewProps> = ({
               </p>
             </div>
           ) : (
-            <div className="space-y-4">
-              {filteredDocs.map((doc) => (
-                <div key={doc.id} className="flex items-start justify-between gap-3">
-                  <div className="space-y-0.5 min-w-0">
-                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                      {doc.title}
+            <div className="space-y-5">
+              {filteredDocs.map((doc) => {
+                const isExpanded = expandedDocId === doc.id;
+                return (
+                  <div key={doc.id} className="space-y-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedDocId(isExpanded ? null : doc.id)
+                          }
+                          className="text-sm font-semibold text-left text-slate-900 dark:text-slate-100 hover:text-blue-700 dark:hover:text-blue-400 flex items-center gap-1.5"
+                        >
+                          <span className="truncate">{doc.title}</span>
+                          {isExpanded ? (
+                            <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                        </button>
+                        <div className="text-xs font-mono-tabular text-slate-400">
+                          {doc.collection} · {doc.wordCount} words · {doc.chunkCount} RAG chunks
+                        </div>
+                        {!isExpanded && (
+                          <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
+                            {doc.rawText.slice(0, 180)}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {onLaunchResearch && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onLaunchResearch({
+                                question: `Analyze the findings, evidence gaps, and policy implications within "${doc.title}" (${doc.collection}).`,
+                                methodology: 'deep_research',
+                                africaFirst: true,
+                                multilingual: false,
+                              })
+                            }
+                            title="Investigate document in Research Council"
+                            className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+                          >
+                            <Play className="w-3 h-3" />
+                            Investigate
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onRemoveDocument(doc.id)}
+                          aria-label="Remove document"
+                          className="p-1.5 text-slate-400 hover:text-red-600 shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="text-xs font-mono-tabular text-slate-400">
-                      {doc.collection} · {doc.wordCount} words · {doc.chunkCount} RAG chunks
-                    </div>
-                    <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
-                      {doc.rawText.slice(0, 180)}
-                    </p>
+
+                    {isExpanded && (
+                      <div className="pl-3 space-y-3 max-h-72 overflow-y-auto text-xs text-slate-700 dark:text-slate-300">
+                        {(doc.chunks && doc.chunks.length > 0
+                          ? doc.chunks
+                          : [{ id: 'full', index: 1, text: doc.rawText }]
+                        ).map((chunk) => (
+                          <div key={chunk.id} className="space-y-1">
+                            <div className="font-mono-tabular text-[11px] text-slate-400">
+                              Chunk #{chunk.index}
+                            </div>
+                            <p className="leading-relaxed whitespace-pre-wrap font-serif-editorial">
+                              {chunk.text}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveDocument(doc.id)}
-                    aria-label="Remove document"
-                    className="p-1.5 text-slate-400 hover:text-red-600 shrink-0"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

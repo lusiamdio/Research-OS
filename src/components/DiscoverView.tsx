@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   Check,
@@ -18,6 +18,9 @@ import type {
 } from '../types/research';
 
 interface DiscoverViewProps {
+  sessionToken: string;
+  initialQuery?: string;
+  onQuerySync?: (query: string) => void;
   onAddSourceToLibrary: (doc: LibraryDocument) => void;
   onLaunchResearch: (params: {
     question: string;
@@ -28,10 +31,13 @@ interface DiscoverViewProps {
 }
 
 export const DiscoverView: React.FC<DiscoverViewProps> = ({
+  sessionToken,
+  initialQuery = '',
+  onQuerySync,
   onAddSourceToLibrary,
   onLaunchResearch,
 }) => {
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery);
   const [africaFirst, setAfricaFirst] = useState(true);
   const [multilingual, setMultilingual] = useState(false);
   const [selectedLangs, setSelectedLangs] = useState<Array<'en' | 'fr' | 'pt' | 'ar'>>([
@@ -54,18 +60,27 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
   const [briefingNotes, setBriefingNotes] = useState('');
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
 
-  const handleSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!query.trim()) return;
+  const lastAutoQueryRef = useRef<string>('');
+
+  const executeSearch = async (targetQuery: string, syncRoute = true) => {
+    const trimmed = targetQuery.trim();
+    if (!trimmed) return;
+    if (syncRoute) {
+      onQuerySync?.(trimmed);
+    }
+    lastAutoQueryRef.current = trimmed;
     setLoading(true);
     setError(null);
     setCandidateGaps([]);
     try {
       const res = await fetch('/api/discover', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
         body: JSON.stringify({
-          query: query.trim(),
+          query: trimmed,
           africaFirst,
           multilingual,
           languages: multilingual ? selectedLangs : ['en'],
@@ -88,6 +103,21 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
     }
   };
 
+  useEffect(() => {
+    const trimmed = (initialQuery || '').trim();
+    if (trimmed) {
+      setQuery(trimmed);
+      if (trimmed !== lastAutoQueryRef.current) {
+        executeSearch(trimmed, false);
+      }
+    }
+  }, [initialQuery]);
+
+  const handleSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeSearch(query, true);
+  };
+
   const handleDiscoverGaps = async () => {
     if (!query.trim()) return;
     setGapLoading(true);
@@ -95,7 +125,10 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
     try {
       const res = await fetch('/api/gaps/discover', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
         body: JSON.stringify({ query: query.trim(), africaFirst }),
       });
       const data = await res.json();

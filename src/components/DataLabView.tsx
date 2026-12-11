@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { BarChart3, Loader2, Play, Upload } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { BarChart3, Code2, Download, Loader2, Play, Trash2, Upload } from 'lucide-react';
 import type { DatasetRecord } from '../types/research';
 import {
   computeColumnStats,
@@ -7,10 +7,15 @@ import {
   getNumericColumns,
   parseCsvText,
 } from '../utils/statistics';
+import { downloadTextFile } from '../utils/citations';
 
 interface DataLabViewProps {
+  sessionToken: string;
   datasets: DatasetRecord[];
+  selectedDatasetId?: string;
+  onSelectDatasetId?: (id?: string) => void;
   onAddDataset: (ds: DatasetRecord) => void;
+  onDeleteDataset?: (id: string) => void;
 }
 
 const SAMPLE_AFRICA_RD_CSV = `Country,Region,GERD_Pct_GDP,Researchers_Per_Million,Internet_Penetration_Pct,Clean_Electricity_Pct,Digital_Gov_Index
@@ -26,10 +31,16 @@ Senegal,West Africa,0.58,546,60.0,22.4,0.59
 Ethiopia,East Africa,0.27,91,19.4,96.1,0.48`;
 
 export const DataLabView: React.FC<DataLabViewProps> = ({
+  sessionToken,
   datasets,
+  selectedDatasetId,
+  onSelectDatasetId,
   onAddDataset,
+  onDeleteDataset,
 }) => {
-  const [activeId, setActiveId] = useState<string>(datasets[0]?.id || '');
+  const [activeId, setActiveId] = useState<string>(
+    selectedDatasetId || datasets[0]?.id || ''
+  );
   const [xCol, setXCol] = useState<string>('');
   const [yCol, setYCol] = useState<string>('');
   const [objective, setObjective] = useState(
@@ -38,6 +49,12 @@ export const DataLabView: React.FC<DataLabViewProps> = ({
   const [aiAnalysis, setAiAnalysis] = useState<string>('');
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (selectedDatasetId) {
+      setActiveId(selectedDatasetId);
+    }
+  }, [selectedDatasetId]);
 
   const activeDataset =
     datasets.find((d) => d.id === activeId) || datasets[0] || null;
@@ -138,7 +155,10 @@ export const DataLabView: React.FC<DataLabViewProps> = ({
     try {
       const res = await fetch('/api/datalab/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
         body: JSON.stringify({
           datasetName: activeDataset.name,
           question: objective,
@@ -266,22 +286,84 @@ export const DataLabView: React.FC<DataLabViewProps> = ({
         </div>
       ) : (
         <div className="space-y-10">
-          {datasets.length > 1 && (
-            <div className="flex flex-wrap items-center gap-4 text-xs">
-              {datasets.map((ds) => (
+          {datasets.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-4 text-xs">
+              <div className="flex flex-wrap items-center gap-4">
+                {datasets.map((ds) => (
+                  <button
+                    key={ds.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveId(ds.id);
+                      onSelectDatasetId?.(ds.id);
+                      setAiAnalysis('');
+                    }}
+                    className={`font-medium transition-colors ${
+                      ds.id === activeDataset.id
+                        ? 'text-blue-700 dark:text-blue-400 font-semibold'
+                        : 'text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {ds.name}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4">
                 <button
-                  key={ds.id}
                   type="button"
-                  onClick={() => setActiveId(ds.id)}
-                  className={`font-medium transition-colors ${
-                    ds.id === activeDataset.id
-                      ? 'text-blue-700 dark:text-blue-400 font-semibold'
-                      : 'text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
+                  onClick={() => {
+                    const payload = {
+                      dataset: activeDataset.name,
+                      sourceLabel: activeDataset.sourceLabel,
+                      rowCount: activeDataset.rows.length,
+                      descriptiveStatistics: stats,
+                      olsRegression: regression,
+                    };
+                    downloadTextFile(
+                      `silacia-stats-${activeDataset.id}.json`,
+                      JSON.stringify(payload, null, 2),
+                      'application/json;charset=utf-8'
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400"
                 >
-                  {ds.name}
+                  <Download className="w-3.5 h-3.5" />
+                  Export Stats JSON
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fencedMatch = aiAnalysis.match(/```python\s*([\s\S]*?)```/i);
+                    const scriptBody = fencedMatch
+                      ? fencedMatch[1].trim()
+                      : `import pandas as pd\nfrom scipy import stats\n\n# Dataset: ${activeDataset.name}\n# Columns: ${activeDataset.columns.join(', ')}\ndf = pd.DataFrame(${JSON.stringify(activeDataset.rows.slice(0, 100))})\nprint(df.describe())\n${
+                          effectiveX && effectiveY
+                            ? `res = stats.linregress(df["${effectiveX}"], df["${effectiveY}"])\nprint(f"slope={res.slope:.4f}, intercept={res.intercept:.4f}, r={res.rvalue:.4f}, r2={res.rvalue**2:.4f}")\n`
+                            : ''
+                        }`;
+                    downloadTextFile(
+                      `silacia-analysis-${activeDataset.id}.py`,
+                      scriptBody,
+                      'text/x-python;charset=utf-8'
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  Download Python (.py)
+                </button>
+                {onDeleteDataset && (
+                  <button
+                    type="button"
+                    onClick={() => onDeleteDataset(activeDataset.id)}
+                    className="inline-flex items-center gap-1 font-medium text-slate-400 hover:text-red-600"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete Dataset
+                  </button>
+                )}
+              </div>
             </div>
           )}
 

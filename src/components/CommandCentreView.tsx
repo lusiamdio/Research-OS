@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -7,6 +7,7 @@ import {
   Braces,
   CheckCircle2,
   Clock,
+  Coins,
   Compass,
   Download,
   ExternalLink,
@@ -28,6 +29,7 @@ import type {
   ResearchDossier,
   ResearchMethodology,
   ResearchSource,
+  UserProfile,
   VerifiedClaim,
   WorkspaceView,
 } from '../types/research';
@@ -38,11 +40,13 @@ import {
   exportDossierJsonBundle,
   exportDossierMarkdown,
   formatCitation,
+  type ScholarAttribution,
 } from '../utils/citations';
 import {
   ReaderTypographyControls,
   getReaderProseClasses,
 } from './ReaderTypographyControls';
+import { estimateResearchTokenCost } from '../utils/tokenPricing';
 
 interface CommandCentreViewProps {
   activeDossier: ResearchDossier | null;
@@ -58,6 +62,10 @@ interface CommandCentreViewProps {
   citationFormat: CitationFormat;
   typography: ReaderTypographySettings;
   onChangeTypography: (next: ReaderTypographySettings) => void;
+  currentUser: UserProfile;
+  enforceOrcidForPublish: boolean;
+  onRequestOrcidLink: () => void;
+  onOpenTokenWallet?: () => void;
 }
 
 const METHODOLOGY_OPTIONS: { value: ResearchMethodology; label: string }[] = [
@@ -147,6 +155,10 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
   citationFormat,
   typography,
   onChangeTypography,
+  currentUser,
+  enforceOrcidForPublish,
+  onRequestOrcidLink,
+  onOpenTokenWallet,
 }) => {
   const [question, setQuestion] = useState(activeDossier?.question || '');
   const [methodology, setMethodology] = useState<ResearchMethodology>(
@@ -160,9 +172,19 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
   );
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
   const [selectedClaimId, setSelectedClaimId] = useState<string | null>(null);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<
     'synthesis' | 'council' | 'gaps' | 'claims' | 'plan'
   >('synthesis');
+
+  useEffect(() => {
+    setQuestion(activeDossier?.question || '');
+    setMethodology(activeDossier?.methodology || 'deep_research');
+    setAfricaFirst(activeDossier?.africaFirst ?? true);
+    setMultilingual(activeDossier?.multilingual ?? false);
+    setSelectedSourceId(null);
+    setSelectedClaimId(null);
+  }, [activeDossier?.id]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -185,31 +207,59 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
   const selectedClaim =
     claims.find((c) => c.id === selectedClaimId) || null;
 
+  const scholarAttribution: ScholarAttribution = {
+    fullName: currentUser.fullName,
+    organisation: currentUser.organisation,
+    orcidId: currentUser.orcidId,
+    orcidVerifiedName: currentUser.orcidVerifiedName,
+  };
+
+  const canPublishExport = !enforceOrcidForPublish || Boolean(currentUser.orcidId);
+
+  const ensureOrcidForExport = (): boolean => {
+    if (canPublishExport) {
+      setExportNotice(null);
+      return true;
+    }
+    setExportNotice(
+      'Publication export policy requires a linked ORCID iD. Link your verified ORCID iD in the sidebar before exporting.'
+    );
+    return false;
+  };
+
   const handleExportMarkdown = () => {
-    if (!activeDossier) return;
-    const md = exportDossierMarkdown(activeDossier, citationFormat);
+    if (!activeDossier || !ensureOrcidForExport()) return;
+    const md = exportDossierMarkdown(
+      activeDossier,
+      citationFormat,
+      scholarAttribution
+    );
     downloadTextFile(
-      `research-os-dossier-${activeDossier.id}.md`,
+      `silacia-dossier-${activeDossier.id}.md`,
       md,
       'text/markdown;charset=utf-8'
     );
   };
 
   const handleExportJson = () => {
-    if (!activeDossier) return;
-    const json = exportDossierJsonBundle(activeDossier, citationFormat);
+    if (!activeDossier || !ensureOrcidForExport()) return;
+    const json = exportDossierJsonBundle(
+      activeDossier,
+      citationFormat,
+      scholarAttribution
+    );
     downloadTextFile(
-      `research-os-dossier-${activeDossier.id}.json`,
+      `silacia-dossier-${activeDossier.id}.json`,
       json,
       'application/json;charset=utf-8'
     );
   };
 
   const handleExportBibtex = () => {
-    if (!activeDossier) return;
-    const bib = exportDossierBibtex(activeDossier);
+    if (!activeDossier || !ensureOrcidForExport()) return;
+    const bib = exportDossierBibtex(activeDossier, scholarAttribution);
     downloadTextFile(
-      `research-os-citations-${activeDossier.id}.bib`,
+      `silacia-citations-${activeDossier.id}.bib`,
       bib,
       'application/x-bibtex;charset=utf-8'
     );
@@ -282,44 +332,60 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
             className="w-full rounded-xl bg-slate-100/70 dark:bg-slate-900/60 px-4 py-3.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/40"
           />
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <label className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Methodology
-              </label>
-              <select
-                value={methodology}
-                onChange={(e) =>
-                  setMethodology(e.target.value as ResearchMethodology)
-                }
-                className="rounded-lg bg-slate-100/70 dark:bg-slate-900/60 px-3 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 focus:outline-none"
-              >
-                {METHODOLOGY_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
+          {(() => {
+            const estimate = estimateResearchTokenCost({
+              methodology,
+              africaFirst,
+              multilingual,
+            });
+            const isAdmin = currentUser.accessTier === 'administrator';
+            return (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Methodology
+                  </label>
+                  <select
+                    value={methodology}
+                    onChange={(e) =>
+                      setMethodology(e.target.value as ResearchMethodology)
+                    }
+                    className="rounded-lg bg-slate-100/70 dark:bg-slate-900/60 px-3 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 focus:outline-none"
+                  >
+                    {METHODOLOGY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="inline-flex items-center gap-1.5 text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
+                    <Coins className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+                    {isAdmin
+                      ? `${estimate.levelLabel} · Admin Exempt`
+                      : `${estimate.levelLabel} · ${estimate.min}–${estimate.max} tokens`}
+                  </span>
+                </div>
 
-            <button
-              type="submit"
-              disabled={!question.trim() || isRunning}
-              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              {isRunning ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  Council Investigating
-                </>
-              ) : (
-                <>
-                  <Play className="w-4 h-4" />
-                  Convene Research Council
-                </>
-              )}
-            </button>
-          </div>
+                <button
+                  type="submit"
+                  disabled={!question.trim() || isRunning}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  {isRunning ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Council Investigating
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-4 h-4" />
+                      Convene Research Council
+                    </>
+                  )}
+                </button>
+              </div>
+            );
+          })()}
         </form>
 
         {!activeDossier && !isRunning && (
@@ -354,13 +420,26 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
       {errorMsg && (
         <div
           role="alert"
-          className="flex items-start gap-3 text-sm text-red-700 dark:text-red-400"
+          className="flex flex-wrap items-center justify-between gap-3 text-sm text-red-700 dark:text-red-400"
         >
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <div>
-            <span className="font-semibold">Pipeline Error: </span>
-            {errorMsg}
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-semibold">Pipeline Error: </span>
+              {errorMsg}
+            </div>
           </div>
+          {onOpenTokenWallet &&
+            currentUser.accessTier !== 'administrator' &&
+            errorMsg.toLowerCase().includes('token') && (
+              <button
+                type="button"
+                onClick={onOpenTokenWallet}
+                className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+              >
+                Buy Tokens ($3 / 1M)
+              </button>
+            )}
         </div>
       )}
 
@@ -422,6 +501,22 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                 )}
               </div>
             </div>
+
+            {exportNotice && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-2.5 rounded-lg"
+              >
+                <span>{exportNotice}</span>
+                <button
+                  type="button"
+                  onClick={onRequestOrcidLink}
+                  className="font-semibold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+                >
+                  Link ORCID iD
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-4">
               {activeDossier.agentTraces.map((trace, idx) => (
@@ -561,12 +656,24 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                   ) : (
                     <>
                       <header className="space-y-2">
-                        <div className="text-xs text-slate-400 dark:text-slate-500">
-                          {activeDossier.methodology.replace(/_/g, ' ')} ·{' '}
-                          {activeDossier.africaFirst
-                            ? 'Africa-First & Global Comparative'
-                            : 'Global Comparative'}
-                          {activeDossier.multilingual ? ' · Cross-Language' : ''}
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 dark:text-slate-500">
+                          <span>
+                            {activeDossier.methodology.replace(/_/g, ' ')} ·{' '}
+                            {activeDossier.africaFirst
+                              ? 'Africa-First & Global Comparative'
+                              : 'Global Comparative'}
+                            {activeDossier.multilingual ? ' · Cross-Language' : ''}
+                          </span>
+                          {typeof activeDossier.tokenCost === 'number' && (
+                            <span className="font-mono-tabular">
+                              {activeDossier.tokenLevelLabel
+                                ? `${activeDossier.tokenLevelLabel} · `
+                                : ''}
+                              {activeDossier.tokenCost === 0
+                                ? 'Admin Exempt (0 tokens)'
+                                : `Charged: ${activeDossier.tokenCost} tokens`}
+                            </span>
+                          )}
                         </div>
                         <h2 className="text-2xl font-semibold text-slate-900 dark:text-slate-100 text-balance leading-snug">
                           {activeDossier.question}
@@ -706,6 +813,24 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                           <div className="text-[11px] text-slate-400 dark:text-slate-500">
                             Caveat: {rep.caveats}
                           </div>
+                          {rep.supportingSourceIds && rep.supportingSourceIds.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                              <span>Sources:</span>
+                              {rep.supportingSourceIds.map((sid) => (
+                                <button
+                                  key={sid}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedClaimId(null);
+                                    setSelectedSourceId(sid);
+                                  }}
+                                  className="font-mono-tabular text-blue-700 dark:text-blue-400 hover:underline"
+                                >
+                                  [{sid}]
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -731,13 +856,32 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                           </div>
                           <div className="space-y-1.5">
                             {deb.perspectives.map((p, k) => (
-                              <div key={k} className="text-xs leading-relaxed">
-                                <span className="font-semibold text-slate-900 dark:text-slate-100">
-                                  {p.agent}:{' '}
-                                </span>
-                                <span className="text-slate-600 dark:text-slate-300">
-                                  {p.position}
-                                </span>
+                              <div key={k} className="text-xs leading-relaxed space-y-1">
+                                <div>
+                                  <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                    {p.agent}:{' '}
+                                  </span>
+                                  <span className="text-slate-600 dark:text-slate-300">
+                                    {p.position}
+                                  </span>
+                                </div>
+                                {p.sourceIds && p.sourceIds.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                    {p.sourceIds.map((sid) => (
+                                      <button
+                                        key={sid}
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedClaimId(null);
+                                          setSelectedSourceId(sid);
+                                        }}
+                                        className="font-mono-tabular text-blue-700 dark:text-blue-400 hover:underline"
+                                      >
+                                        [{sid}]
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
                             ))}
                           </div>
@@ -764,7 +908,7 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                   </div>
                   <div className="space-y-6">
                     {(activeDossier.candidateGaps || []).map((gap) => (
-                      <div key={gap.id} className="space-y-2">
+                      <div key={gap.id} className="space-y-2.5">
                         <div className="flex items-center justify-between text-xs font-mono-tabular">
                           <span className="text-blue-700 dark:text-blue-400 font-semibold">
                             {gap.id} · Candidate Gap
@@ -784,11 +928,59 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                         </p>
                         <div className="space-y-1 text-xs text-slate-600 dark:text-slate-400">
                           {gap.proposedQuestions.map((pq, i) => (
-                            <div key={i}>• {pq}</div>
+                            <div key={i} className="flex items-start gap-2">
+                              <span>•</span>
+                              <button
+                                type="button"
+                                onClick={() => setQuestion(pq)}
+                                className="text-left hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
+                                title="Load into inquiry composer"
+                              >
+                                {pq}
+                              </button>
+                            </div>
                           ))}
                         </div>
                         <div className="text-[11px] text-amber-700 dark:text-amber-400">
                           Coverage Caveat: {gap.coverageCaveat}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-4 pt-1 text-xs">
+                          <button
+                            type="button"
+                            disabled={isRunning}
+                            onClick={() =>
+                              onStartResearch({
+                                question:
+                                  gap.proposedQuestions[0] ||
+                                  `Investigate research gap: ${gap.title} (${gap.intersection})`,
+                                methodology: 'deep_research',
+                                africaFirst,
+                                multilingual,
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 font-semibold text-blue-700 dark:text-blue-400 hover:underline disabled:opacity-50"
+                          >
+                            Investigate in Research Council
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                          {gap.relatedSourceIds && gap.relatedSourceIds.length > 0 && (
+                            <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                              <span>Related:</span>
+                              {gap.relatedSourceIds.map((sid) => (
+                                <button
+                                  key={sid}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedClaimId(null);
+                                    setSelectedSourceId(sid);
+                                  }}
+                                  className="font-mono-tabular text-blue-700 dark:text-blue-400 hover:underline"
+                                >
+                                  [{sid}]
+                                </button>
+                              ))}
+                            </span>
+                          )}
                         </div>
                       </div>
                     ))}

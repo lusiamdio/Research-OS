@@ -107,15 +107,15 @@ async function fetchOpenAlexCountryResearch(iso2: string) {
   try {
     const [worksRes, recentRes, instRes] = await Promise.all([
       fetch(
-        `https://api.openalex.org/works?filter=authorships.institutions.country_code:${iso2}&sort=cited_by_count:desc&per-page=6&mailto=research@meridian-os.org`,
+        `https://api.openalex.org/works?filter=authorships.institutions.country_code:${iso2}&sort=cited_by_count:desc&per-page=6&mailto=research@silacia.org`,
         { signal: controller.signal }
       ),
       fetch(
-        `https://api.openalex.org/works?filter=authorships.institutions.country_code:${iso2},publication_year:>2020&per-page=1&mailto=research@meridian-os.org`,
+        `https://api.openalex.org/works?filter=authorships.institutions.country_code:${iso2},publication_year:>2020&per-page=1&mailto=research@silacia.org`,
         { signal: controller.signal }
       ),
       fetch(
-        `https://api.openalex.org/institutions?filter=country_code:${iso2}&sort=works_count:desc&per-page=5&mailto=research@meridian-os.org`,
+        `https://api.openalex.org/institutions?filter=country_code:${iso2}&sort=works_count:desc&per-page=5&mailto=research@silacia.org`,
         { signal: controller.signal }
       ),
     ]);

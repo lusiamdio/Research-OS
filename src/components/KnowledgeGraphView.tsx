@@ -1,15 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import { Network, Search } from 'lucide-react';
+import { ExternalLink, Network, Play, Search } from 'lucide-react';
 import type {
   KnowledgeGraphNode,
   KnowledgeNodeType,
   ResearchDossier,
+  ResearchMethodology,
   WorkspaceView,
 } from '../types/research';
 
 interface KnowledgeGraphViewProps {
   activeDossier: ResearchDossier | null;
   onNavigate: (view: WorkspaceView) => void;
+  onLaunchResearch?: (params: {
+    question: string;
+    methodology: ResearchMethodology;
+    africaFirst: boolean;
+    multilingual: boolean;
+  }) => void;
 }
 
 const NODE_COLORS: Record<KnowledgeNodeType, string> = {
@@ -31,6 +38,7 @@ interface PositionedNode extends KnowledgeGraphNode {
 export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
   activeDossier,
   onNavigate,
+  onLaunchResearch,
 }) => {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<KnowledgeNodeType | 'all'>('all');
@@ -326,6 +334,59 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
                   })}
                 </ul>
               </div>
+
+              {selectedNode.sourceIds && selectedNode.sourceIds.length > 0 && (
+                <div className="space-y-2 pt-2">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Supporting Sources
+                  </div>
+                  <div className="space-y-2 text-xs">
+                    {selectedNode.sourceIds.map((sid) => {
+                      const src = activeDossier.sources.find((s) => s.id === sid);
+                      if (!src) return null;
+                      return (
+                        <div key={sid} className="space-y-0.5">
+                          <div className="font-mono-tabular text-[11px] text-slate-400">
+                            [{src.id}] · {src.year ?? 'n.d.'}
+                          </div>
+                          <div className="font-medium text-slate-800 dark:text-slate-200">
+                            {src.title}
+                          </div>
+                          {src.url.startsWith('http') && (
+                            <a
+                              href={src.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline"
+                            >
+                              Open Source
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {onLaunchResearch && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onLaunchResearch({
+                      question: `Investigate the role, empirical evidence, and policy relationships of "${selectedNode.label}" (${selectedNode.type}) in relation to: ${activeDossier.question}`,
+                      methodology: 'deep_research',
+                      africaFirst: activeDossier.africaFirst,
+                      multilingual: Boolean(activeDossier.multilingual),
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline pt-2"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  Investigate Entity in Council
+                </button>
+              )}
             </div>
           ) : (
             <p className="text-xs text-slate-400 leading-relaxed">

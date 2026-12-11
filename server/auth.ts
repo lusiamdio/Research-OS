@@ -7,93 +7,132 @@ import type {
   ResearchRoleOption,
   UserProfile,
 } from '../src/types/research.ts';
-
-interface StoredUser {
-  profile: UserProfile;
-  passwordSalt: string;
-  passwordHash: string;
-}
-
-interface MfaChallenge {
-  challengeId: string;
-  userId: string;
-  code: string;
-  expiresAt: number;
-}
-
-interface ResetChallenge {
-  token: string;
-  email: string;
-  expiresAt: number;
-}
-
-interface AdminPolicySettings {
-  requireInstitutionalMfa: boolean;
-  allowSelfRegistration: boolean;
-  enforceOrcidForPublish: boolean;
-  defaultDataResidency: string;
-}
+import {
+  deleteAuthChallenge,
+  deleteInstitutionDirectory,
+  getAdminPolicy,
+  getAuthChallenge,
+  getUserByEmail,
+  getUserById,
+  insertTokenTransactionRow,
+  insertUser,
+  isTokenRevokedInDb,
+  listAllUserProfiles,
+  listInstitutionDirectories,
+  revokeTokenInDb,
+  saveAdminPolicy,
+  saveAuthChallenge,
+  updateUserRecord,
+  upsertInstitutionDirectory,
+  type AdminPolicySettings,
+} from './db.ts';
+import { WELCOME_FREE_TOKENS } from './tokens.ts';
 
 const SESSION_SIGNING_KEY =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
     ? process.env.SESSION_SECRET
     : crypto.randomBytes(32).toString('hex');
 
-const TOKEN_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
-const usersById = new Map<string, StoredUser>();
-const usersByEmail = new Map<string, string>();
-const revokedTokenIds = new Set<string>();
-const mfaChallenges = new Map<string, MfaChallenge>();
-const resetChallenges = new Map<string, ResetChallenge>();
+export const TOKEN_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
+export const SESSION_COOKIE_NAME = 'silacia_session';
 
-let adminClaimed = false;
-let claimedAdminEmail: string | null = null;
+export function parseCookies(cookieHeader?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
 
-const adminPolicy: AdminPolicySettings = {
-  requireInstitutionalMfa: true,
-  allowSelfRegistration: true,
-  enforceOrcidForPublish: false,
-  defaultDataResidency: 'Africa & EU Sovereign Isolation',
-};
+export function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return req.secure || forwardedProto === 'https';
+}
 
-export const INSTITUTION_SSO_DIRECTORY: InstitutionSsoDirectory[] = [
-  {
-    domain: 'uct.ac.za',
-    name: 'University of Cape Town',
-    country: 'South Africa',
-    protocol: 'SAML 2.0',
-  },
-  {
-    domain: 'uonbi.ac.ke',
-    name: 'University of Nairobi',
-    country: 'Kenya',
-    protocol: 'OIDC',
-  },
-  {
-    domain: 'ug.edu.gh',
-    name: 'University of Ghana',
-    country: 'Ghana',
-    protocol: 'SAML 2.0',
-  },
-  {
-    domain: 'cu.edu.eg',
-    name: 'Cairo University',
-    country: 'Egypt',
-    protocol: 'OIDC',
-  },
-  {
-    domain: 'uneca.org',
-    name: 'UN Economic Commission for Africa',
-    country: 'Ethiopia',
-    protocol: 'SAML 2.0',
-  },
-  {
-    domain: 'aau.org',
-    name: 'Association of African Universities',
-    country: 'Ghana',
-    protocol: 'OIDC',
-  },
-];
+export function setSessionCookie(
+  req: Request,
+  res: Response,
+  token: string,
+  rememberMe = true
+): void {
+  const https = isHttpsRequest(req);
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    path: '/',
+    sameSite: https ? 'none' : 'lax',
+    secure: https,
+    ...(https ? { partitioned: true } : {}),
+    ...(rememberMe ? { maxAge: TOKEN_TTL_MS } : {}),
+  });
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  const https = isHttpsRequest(req);
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    path: '/',
+    sameSite: https ? 'none' : 'lax',
+    secure: https,
+    ...(https ? { partitioned: true } : {}),
+  });
+}
+
+export function hasTrustedCsrfOrigin(req: Request): boolean {
+  if (req.headers['x-requested-with'] === 'SILACIA-App') {
+    return true;
+  }
+  const host = (
+    (req.headers['x-forwarded-host'] as string | undefined) ||
+    req.headers.host ||
+    ''
+  )
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const originHeader = req.headers.origin || req.headers.referer;
+  if (!originHeader || !host) return false;
+  try {
+    const parsed = new URL(originHeader);
+    return parsed.host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSessionFromCookieOrHeader(req: Request): {
+  token: string;
+  user: UserProfile;
+  jti: string;
+} | null {
+  const authHeader = req.headers.authorization || '';
+  let token = authHeader.startsWith('Bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  if (!token) {
+    const cookies = parseCookies(req.headers.cookie);
+    token = cookies[SESSION_COOKIE_NAME] || '';
+  }
+  if (!token) return null;
+  const payload = verifySessionToken(token);
+  if (!payload) return null;
+  const stored = getUserById(payload.sub);
+  if (!stored) return null;
+  return { token, user: stored.profile, jti: payload.jti };
+}
 
 export const VALID_ROLES: ResearchRoleOption[] = [
   'Academic researcher',
@@ -118,7 +157,10 @@ export const VALID_INTERESTS: ResearchInterestOption[] = [
   'Social Sciences',
 ];
 
-function hashPassword(password: string, existingSalt?: string): {
+function hashPassword(
+  password: string,
+  existingSalt?: string
+): {
   salt: string;
   hash: string;
 } {
@@ -182,7 +224,7 @@ export function verifySessionToken(token: string): {
     };
     if (!parsed.sub || !parsed.jti || !parsed.exp) return null;
     if (Date.now() > parsed.exp) return null;
-    if (revokedTokenIds.has(parsed.jti)) return null;
+    if (isTokenRevokedInDb(parsed.jti)) return null;
     return parsed;
   } catch {
     return null;
@@ -224,7 +266,7 @@ export function requireAuth(
     res.status(401).json({ error: 'Invalid or expired session token.' });
     return;
   }
-  const stored = usersById.get(payload.sub);
+  const stored = getUserById(payload.sub);
   if (!stored) {
     res.status(401).json({ error: 'Account session no longer exists.' });
     return;
@@ -253,12 +295,25 @@ export function isEnvAdminConfigured(): boolean {
   return code.length >= 6;
 }
 
+export function getPublicPolicySummary() {
+  const policy = getAdminPolicy();
+  return {
+    requireInstitutionalMfa: policy.requireInstitutionalMfa,
+    allowSelfRegistration: policy.allowSelfRegistration,
+    enforceOrcidForPublish: policy.enforceOrcidForPublish,
+    defaultDataResidency: policy.defaultDataResidency,
+  };
+}
+
 export function getAuthGatewayStatus() {
+  const policy = getAdminPolicy();
   return {
     adminConfigured: isEnvAdminConfigured(),
-    adminClaimed,
-    allowSelfRegistration: adminPolicy.allowSelfRegistration,
-    institutionDirectories: INSTITUTION_SSO_DIRECTORY,
+    adminClaimed: policy.adminClaimed,
+    allowSelfRegistration: policy.allowSelfRegistration,
+    requireInstitutionalMfa: policy.requireInstitutionalMfa,
+    enforceOrcidForPublish: policy.enforceOrcidForPublish,
+    institutionDirectories: listInstitutionDirectories(),
   };
 }
 
@@ -269,7 +324,8 @@ export function claimInitialAdminAccount(input: {
   organisation: string;
   country?: string;
 }): { token: string; user: UserProfile } | { error: string; status: number } {
-  if (isEnvAdminConfigured() || adminClaimed) {
+  const policy = getAdminPolicy();
+  if (isEnvAdminConfigured() || policy.adminClaimed) {
     return {
       error: 'Administrator access has already been configured.',
       status: 409,
@@ -285,7 +341,7 @@ export function claimInitialAdminAccount(input: {
       status: 400,
     };
   }
-  if (usersByEmail.has(email)) {
+  if (getUserByEmail(email)) {
     return { error: 'An account with this email already exists.', status: 409 };
   }
 
@@ -303,18 +359,21 @@ export function claimInitialAdminAccount(input: {
     mfaEnabled: false,
     onboardingCompleted: true,
     ssoProvider: 'credentials',
+    tokenBalance: 0,
+    welcomeBonusGranted: false,
     createdAt: now,
     lastLoginAt: now,
   };
 
-  usersById.set(profile.id, {
+  insertUser({
     profile,
     passwordSalt: salt,
     passwordHash: hash,
   });
-  usersByEmail.set(email, profile.id);
-  adminClaimed = true;
-  claimedAdminEmail = email;
+  saveAdminPolicy({
+    adminClaimed: true,
+    claimedAdminEmail: email,
+  });
 
   return issueSessionForUser(profile);
 }
@@ -330,9 +389,11 @@ export function registerResearcherAccount(input: {
   orcidVerifiedName?: string;
   accessTier?: AuthAccessTier;
 }): { token: string; user: UserProfile } | { error: string; status: number } {
-  if (!adminPolicy.allowSelfRegistration) {
+  const policy = getAdminPolicy();
+  if (!policy.allowSelfRegistration) {
     return {
-      error: 'Self-registration is currently restricted by your institutional administrator.',
+      error:
+        'Self-registration is currently restricted by your institutional administrator.',
       status: 403,
     };
   }
@@ -350,7 +411,7 @@ export function registerResearcherAccount(input: {
       status: 400,
     };
   }
-  if (usersByEmail.has(email)) {
+  if (getUserByEmail(email)) {
     return {
       error: 'An account with this email already exists. Please sign in.',
       status: 409,
@@ -364,8 +425,9 @@ export function registerResearcherAccount(input: {
     : 'Academic researcher';
 
   const domain = email.split('@')[1] || '';
+  const directories = listInstitutionDirectories();
   const isInstitutionalDomain =
-    INSTITUTION_SSO_DIRECTORY.some((d) => d.domain === domain) ||
+    directories.some((d) => d.domain.toLowerCase() === domain) ||
     input.accessTier === 'institutional';
 
   const safeTier: AuthAccessTier = isInstitutionalDomain
@@ -389,16 +451,28 @@ export function registerResearcherAccount(input: {
     mfaEnabled: false,
     onboardingCompleted: false,
     ssoProvider: 'credentials',
+    tokenBalance: WELCOME_FREE_TOKENS,
+    welcomeBonusGranted: true,
     createdAt: now,
     lastLoginAt: now,
   };
 
-  usersById.set(profile.id, {
+  insertUser({
     profile,
     passwordSalt: salt,
     passwordHash: hash,
   });
-  usersByEmail.set(email, profile.id);
+  insertTokenTransactionRow({
+    id: `tok_welcome_${profile.id}`,
+    userId: profile.id,
+    kind: 'welcome_grant',
+    tokensDelta: WELCOME_FREE_TOKENS,
+    balanceAfter: WELCOME_FREE_TOKENS,
+    amountUsdCents: null,
+    referenceId: 'WELCOME-100K',
+    description: 'First-time sign-up welcome grant (100,000 free tokens)',
+    createdAt: now,
+  });
 
   return issueSessionForUser(profile);
 }
@@ -417,6 +491,8 @@ export function loginWithCredentials(input: {
     return { error: 'Email and password are required.', status: 400 };
   }
 
+  const policy = getAdminPolicy();
+
   // Handle env-configured ADMIN_PASSCODE login when requested in Administrator mode
   if (input.accessTier === 'administrator' && isEnvAdminConfigured()) {
     const expectedPasscode = (process.env.ADMIN_PASSCODE || '').trim();
@@ -426,14 +502,24 @@ export function loginWithCredentials(input: {
       providedBuf.length === expectedBuf.length &&
       crypto.timingSafeEqual(providedBuf, expectedBuf)
     ) {
-      const existingId = usersByEmail.get(email);
+      const existing = getUserByEmail(email);
+      if (
+        policy.claimedAdminEmail &&
+        policy.claimedAdminEmail !== email &&
+        existing?.profile.accessTier !== 'administrator'
+      ) {
+        return {
+          error: 'This account does not hold administrator privileges.',
+          status: 403,
+        };
+      }
       let profile: UserProfile;
-      if (existingId && usersById.has(existingId)) {
-        const stored = usersById.get(existingId)!;
-        stored.profile.accessTier = 'administrator';
-        stored.profile.role = 'Institutional administrator';
-        stored.profile.lastLoginAt = new Date().toISOString();
-        profile = stored.profile;
+      if (existing) {
+        existing.profile.accessTier = 'administrator';
+        existing.profile.role = 'Institutional administrator';
+        existing.profile.lastLoginAt = new Date().toISOString();
+        updateUserRecord(existing);
+        profile = existing.profile;
       } else {
         const { salt, hash } = hashPassword(input.password);
         const now = new Date().toISOString();
@@ -442,40 +528,46 @@ export function loginWithCredentials(input: {
           fullName: 'Institutional Administrator',
           email,
           country: 'Global',
-          organisation: 'Research OS Governance',
+          organisation: 'SILACIA Governance',
           role: 'Institutional administrator',
           accessTier: 'administrator',
           interests: ['Artificial Intelligence', 'Public Policy', 'Governance'],
           mfaEnabled: false,
           onboardingCompleted: true,
           ssoProvider: 'credentials',
+          tokenBalance: 0,
+          welcomeBonusGranted: false,
           createdAt: now,
           lastLoginAt: now,
         };
-        usersById.set(profile.id, {
+        insertUser({
           profile,
           passwordSalt: salt,
           passwordHash: hash,
         });
-        usersByEmail.set(email, profile.id);
+      }
+      if (!policy.claimedAdminEmail) {
+        saveAdminPolicy({
+          adminClaimed: true,
+          claimedAdminEmail: email,
+        });
       }
       return { ...issueSessionForUser(profile), mfaRequired: false };
     }
   }
 
-  const userId = usersByEmail.get(email);
-  if (!userId) {
-    return { error: 'Invalid email or password.', status: 401 };
-  }
-  const stored = usersById.get(userId);
-  if (!stored || !verifyPassword(input.password, stored.passwordSalt, stored.passwordHash)) {
+  const stored = getUserByEmail(email);
+  if (
+    !stored ||
+    !verifyPassword(input.password, stored.passwordSalt, stored.passwordHash)
+  ) {
     return { error: 'Invalid email or password.', status: 401 };
   }
 
   if (
     input.accessTier === 'administrator' &&
     stored.profile.accessTier !== 'administrator' &&
-    claimedAdminEmail !== email
+    policy.claimedAdminEmail !== email
   ) {
     return {
       error: 'This account does not hold administrator privileges.',
@@ -483,24 +575,62 @@ export function loginWithCredentials(input: {
     };
   }
 
+  const directories = listInstitutionDirectories();
+  const emailDomain = email.split('@')[1] || '';
+  const matchedDirectory = directories.find(
+    (d) => d.domain.toLowerCase() === emailDomain
+  );
+
+  if (matchedDirectory && stored.profile.accessTier === 'individual') {
+    stored.profile.accessTier = 'institutional';
+    if (
+      !stored.profile.organisation ||
+      stored.profile.organisation === 'Independent Research'
+    ) {
+      stored.profile.organisation = matchedDirectory.name;
+    }
+  }
+
   if (
     input.accessTier === 'institutional' &&
-    input.organisationDomain &&
-    email.endsWith(`@${input.organisationDomain.toLowerCase()}`) &&
     stored.profile.accessTier === 'individual'
   ) {
-    stored.profile.accessTier = 'institutional';
+    if (
+      input.organisationDomain &&
+      email.endsWith(`@${input.organisationDomain.toLowerCase()}`)
+    ) {
+      const selectedDir = directories.find(
+        (d) => d.domain.toLowerCase() === input.organisationDomain!.toLowerCase()
+      );
+      stored.profile.accessTier = 'institutional';
+      if (selectedDir && stored.profile.organisation === 'Independent Research') {
+        stored.profile.organisation = selectedDir.name;
+      }
+    } else {
+      return {
+        error:
+          'Institutional access requires an accredited organisational email or an Institutional account.',
+        status: 403,
+      };
+    }
   }
 
   stored.profile.lastLoginAt = new Date().toISOString();
+  updateUserRecord(stored);
 
-  if (stored.profile.mfaEnabled) {
+  const requiresMfa =
+    stored.profile.mfaEnabled ||
+    (stored.profile.accessTier === 'institutional' &&
+      policy.requireInstitutionalMfa);
+
+  if (requiresMfa) {
     const challengeId = `mfa_${crypto.randomBytes(12).toString('hex')}`;
     const code = String(crypto.randomInt(100000, 999999));
-    mfaChallenges.set(challengeId, {
-      challengeId,
-      userId: stored.profile.id,
-      code,
+    saveAuthChallenge({
+      id: challengeId,
+      kind: 'mfa',
+      userIdOrEmail: stored.profile.id,
+      secretCode: code,
       expiresAt: Date.now() + 1000 * 60 * 5,
     });
     return {
@@ -518,20 +648,23 @@ export function verifyMfaChallenge(input: {
   challengeId: string;
   code: string;
 }): { token: string; user: UserProfile } | { error: string; status: number } {
-  const challenge = mfaChallenges.get(input.challengeId);
+  const challenge = getAuthChallenge(input.challengeId, 'mfa');
   if (!challenge || Date.now() > challenge.expiresAt) {
-    return { error: 'Verification challenge expired. Please sign in again.', status: 401 };
+    return {
+      error: 'Verification challenge expired. Please sign in again.',
+      status: 401,
+    };
   }
   const providedBuf = Buffer.from(input.code.trim());
-  const expectedBuf = Buffer.from(challenge.code);
+  const expectedBuf = Buffer.from(challenge.secretCode);
   if (
     providedBuf.length !== expectedBuf.length ||
     !crypto.timingSafeEqual(providedBuf, expectedBuf)
   ) {
     return { error: 'Invalid 6-digit verification code.', status: 401 };
   }
-  mfaChallenges.delete(input.challengeId);
-  const stored = usersById.get(challenge.userId);
+  deleteAuthChallenge(challenge.id);
+  const stored = getUserById(challenge.userIdOrEmail);
   if (!stored) {
     return { error: 'Account not found.', status: 404 };
   }
@@ -539,7 +672,7 @@ export function verifyMfaChallenge(input: {
 }
 
 export function loginWithFederatedIdentity(input: {
-  provider: 'google' | 'microsoft' | 'institutional_sso' | 'orcid';
+  provider: 'institutional_sso' | 'orcid';
   email?: string;
   fullName?: string;
   organisation?: string;
@@ -547,12 +680,24 @@ export function loginWithFederatedIdentity(input: {
   orcidId?: string;
   orcidVerifiedName?: string;
   domain?: string;
-}): { token: string; user: UserProfile } | { error: string; status: number } {
+}):
+  | { token: string; user: UserProfile; mfaRequired?: false }
+  | { mfaRequired: true; challengeId: string; previewCode: string; email: string }
+  | { error: string; status: number } {
+  const policy = getAdminPolicy();
+  const directories = listInstitutionDirectories();
   const domainMatch = input.domain
-    ? INSTITUTION_SSO_DIRECTORY.find(
+    ? directories.find(
         (d) => d.domain.toLowerCase() === input.domain!.toLowerCase()
       )
     : undefined;
+
+  if (input.provider === 'institutional_sso' && !domainMatch) {
+    return {
+      error: 'Selected institutional SSO directory is not authorised.',
+      status: 403,
+    };
+  }
 
   const resolvedEmail = (
     input.email?.trim() ||
@@ -567,56 +712,132 @@ export function loginWithFederatedIdentity(input: {
     };
   }
 
-  const existingId = usersByEmail.get(resolvedEmail);
-  if (existingId && usersById.has(existingId)) {
-    const stored = usersById.get(existingId)!;
-    stored.profile.lastLoginAt = new Date().toISOString();
-    if (input.orcidId) stored.profile.orcidId = input.orcidId;
-    if (input.orcidVerifiedName) {
-      stored.profile.orcidVerifiedName = input.orcidVerifiedName;
-    }
-    return issueSessionForUser(stored.profile);
+  const emailDomain = resolvedEmail.split('@')[1] || '';
+  const emailDirMatch = directories.find(
+    (d) => d.domain.toLowerCase() === emailDomain
+  );
+
+  if (
+    input.provider === 'institutional_sso' &&
+    input.email?.trim() &&
+    emailDomain !== domainMatch!.domain.toLowerCase() &&
+    !emailDirMatch
+  ) {
+    return {
+      error: `Institutional email must belong to ${domainMatch!.domain} or an accredited directory domain.`,
+      status: 400,
+    };
   }
 
-  const randomSecret = crypto.randomBytes(24).toString('hex');
-  const { salt, hash } = hashPassword(randomSecret);
-  const now = new Date().toISOString();
-  const isInst = input.provider === 'institutional_sso' || Boolean(domainMatch);
+  const existing = getUserByEmail(resolvedEmail);
+  let targetProfile: UserProfile;
 
-  const profile: UserProfile = {
-    id: `usr_${crypto.randomBytes(8).toString('hex')}`,
-    fullName:
-      input.fullName?.trim() ||
-      input.orcidVerifiedName?.trim() ||
-      resolvedEmail.split('@')[0].replace(/[._]/g, ' '),
-    email: resolvedEmail,
-    country: input.country?.trim() || domainMatch?.country || 'Kenya',
-    organisation:
-      input.organisation?.trim() ||
-      domainMatch?.name ||
-      (input.provider === 'orcid'
-        ? 'ORCID Scholarly Network'
-        : 'Academic Partner Workspace'),
-    role: 'Academic researcher',
-    accessTier: isInst ? 'institutional' : 'individual',
-    interests: [],
-    orcidId: input.orcidId,
-    orcidVerifiedName: input.orcidVerifiedName,
-    mfaEnabled: false,
-    onboardingCompleted: false,
-    ssoProvider: input.provider,
-    createdAt: now,
-    lastLoginAt: now,
-  };
+  if (existing) {
+    existing.profile.lastLoginAt = new Date().toISOString();
+    if (input.orcidId) existing.profile.orcidId = input.orcidId;
+    if (input.orcidVerifiedName) {
+      existing.profile.orcidVerifiedName = input.orcidVerifiedName;
+    }
+    if (
+      (input.provider === 'institutional_sso' || Boolean(emailDirMatch)) &&
+      existing.profile.accessTier === 'individual'
+    ) {
+      existing.profile.accessTier = 'institutional';
+      if (domainMatch || emailDirMatch) {
+        existing.profile.organisation =
+          (emailDirMatch || domainMatch)!.name;
+      }
+    }
+    updateUserRecord(existing);
+    targetProfile = existing.profile;
+  } else {
+    if (input.provider === 'orcid' && !policy.allowSelfRegistration) {
+      return {
+        error:
+          'New ORCID self-registration is currently restricted by your administrator.',
+        status: 403,
+      };
+    }
 
-  usersById.set(profile.id, {
-    profile,
-    passwordSalt: salt,
-    passwordHash: hash,
-  });
-  usersByEmail.set(resolvedEmail, profile.id);
+    const randomSecret = crypto.randomBytes(24).toString('hex');
+    const { salt, hash } = hashPassword(randomSecret);
+    const now = new Date().toISOString();
+    const isInst =
+      input.provider === 'institutional_sso' ||
+      Boolean(domainMatch) ||
+      Boolean(emailDirMatch);
+    const orgDir = emailDirMatch || domainMatch;
 
-  return issueSessionForUser(profile);
+    targetProfile = {
+      id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+      fullName:
+        input.fullName?.trim() ||
+        input.orcidVerifiedName?.trim() ||
+        resolvedEmail.split('@')[0].replace(/[._]/g, ' '),
+      email: resolvedEmail,
+      country: input.country?.trim() || orgDir?.country || 'Kenya',
+      organisation:
+        input.organisation?.trim() ||
+        orgDir?.name ||
+        (input.provider === 'orcid'
+          ? 'ORCID Scholarly Network'
+          : 'Academic Partner Workspace'),
+      role: 'Academic researcher',
+      accessTier: isInst ? 'institutional' : 'individual',
+      interests: [],
+      orcidId: input.orcidId,
+      orcidVerifiedName: input.orcidVerifiedName,
+      mfaEnabled: false,
+      onboardingCompleted: false,
+      ssoProvider: input.provider,
+      tokenBalance: WELCOME_FREE_TOKENS,
+      welcomeBonusGranted: true,
+      createdAt: now,
+      lastLoginAt: now,
+    };
+
+    insertUser({
+      profile: targetProfile,
+      passwordSalt: salt,
+      passwordHash: hash,
+    });
+    insertTokenTransactionRow({
+      id: `tok_welcome_${targetProfile.id}`,
+      userId: targetProfile.id,
+      kind: 'welcome_grant',
+      tokensDelta: WELCOME_FREE_TOKENS,
+      balanceAfter: WELCOME_FREE_TOKENS,
+      amountUsdCents: null,
+      referenceId: 'WELCOME-100K',
+      description: 'First-time sign-up welcome grant (100,000 free tokens)',
+      createdAt: now,
+    });
+  }
+
+  const requiresMfa =
+    targetProfile.mfaEnabled ||
+    (targetProfile.accessTier === 'institutional' &&
+      policy.requireInstitutionalMfa);
+
+  if (requiresMfa) {
+    const challengeId = `mfa_${crypto.randomBytes(12).toString('hex')}`;
+    const code = String(crypto.randomInt(100000, 999999));
+    saveAuthChallenge({
+      id: challengeId,
+      kind: 'mfa',
+      userIdOrEmail: targetProfile.id,
+      secretCode: code,
+      expiresAt: Date.now() + 1000 * 60 * 5,
+    });
+    return {
+      mfaRequired: true,
+      challengeId,
+      previewCode: code,
+      email: targetProfile.email,
+    };
+  }
+
+  return { ...issueSessionForUser(targetProfile), mfaRequired: false };
 }
 
 export function requestPasswordReset(emailRaw: string): {
@@ -625,10 +846,12 @@ export function requestPasswordReset(emailRaw: string): {
 } {
   const email = emailRaw.trim().toLowerCase();
   const token = crypto.randomBytes(12).toString('hex');
-  if (usersByEmail.has(email)) {
-    resetChallenges.set(token, {
-      token,
-      email,
+  if (getUserByEmail(email)) {
+    saveAuthChallenge({
+      id: token,
+      kind: 'reset',
+      userIdOrEmail: email,
+      secretCode: token,
       expiresAt: Date.now() + 1000 * 60 * 15,
     });
     return {
@@ -647,22 +870,22 @@ export function completePasswordReset(input: {
   token: string;
   newPassword: string;
 }): { ok: true } | { error: string; status: number } {
-  const challenge = resetChallenges.get(input.token.trim());
+  const challenge = getAuthChallenge(input.token.trim(), 'reset');
   if (!challenge || Date.now() > challenge.expiresAt) {
     return { error: 'Reset token is invalid or expired.', status: 400 };
   }
   if (input.newPassword.length < 8) {
     return { error: 'New password must be at least 8 characters.', status: 400 };
   }
-  const userId = usersByEmail.get(challenge.email);
-  if (!userId || !usersById.has(userId)) {
+  const stored = getUserByEmail(challenge.userIdOrEmail);
+  if (!stored) {
     return { error: 'Account not found.', status: 404 };
   }
-  const stored = usersById.get(userId)!;
   const { salt, hash } = hashPassword(input.newPassword);
   stored.passwordSalt = salt;
   stored.passwordHash = hash;
-  resetChallenges.delete(challenge.token);
+  updateUserRecord(stored);
+  deleteAuthChallenge(challenge.id);
   return { ok: true };
 }
 
@@ -679,11 +902,10 @@ export function updateUserProfile(
     country?: string;
   }
 ): UserProfile | null {
-  const stored = usersById.get(userId);
+  const stored = getUserById(userId);
   if (!stored) return null;
 
   if (updates.role && VALID_ROLES.includes(updates.role)) {
-    // Only existing administrators may keep administrator tier; non-admins cannot self-escalate
     if (
       updates.role === 'Institutional administrator' &&
       stored.profile.accessTier !== 'administrator'
@@ -699,38 +921,66 @@ export function updateUserProfile(
     );
   }
   if (typeof updates.orcidId === 'string') {
-    stored.profile.orcidId = updates.orcidId.trim() || undefined;
+    const cleanedOrcid = updates.orcidId.trim().toUpperCase();
+    if (cleanedOrcid && !/^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/.test(cleanedOrcid)) {
+      return stored.profile;
+    }
+    stored.profile.orcidId = cleanedOrcid || undefined;
+    if (!cleanedOrcid) {
+      stored.profile.orcidVerifiedName = undefined;
+    }
   }
   if (typeof updates.orcidVerifiedName === 'string') {
     stored.profile.orcidVerifiedName =
       updates.orcidVerifiedName.trim() || undefined;
   }
   if (typeof updates.mfaEnabled === 'boolean') {
-    stored.profile.mfaEnabled = updates.mfaEnabled;
+    const policy = getAdminPolicy();
+    if (
+      stored.profile.accessTier === 'institutional' &&
+      policy.requireInstitutionalMfa &&
+      !updates.mfaEnabled
+    ) {
+      // Institutional MFA cannot be disabled by the member while enforced
+      stored.profile.mfaEnabled = true;
+    } else if (stored.profile.accessTier !== 'institutional') {
+      stored.profile.mfaEnabled = updates.mfaEnabled;
+    }
   }
   if (typeof updates.onboardingCompleted === 'boolean') {
     stored.profile.onboardingCompleted = updates.onboardingCompleted;
   }
-  if (typeof updates.organisation === 'string' && updates.organisation.trim()) {
+  if (
+    typeof updates.organisation === 'string' &&
+    updates.organisation.trim() &&
+    stored.profile.accessTier !== 'institutional'
+  ) {
     stored.profile.organisation = updates.organisation.trim();
   }
   if (typeof updates.country === 'string' && updates.country.trim()) {
     stored.profile.country = updates.country.trim();
   }
 
+  updateUserRecord(stored);
   return stored.profile;
 }
 
 export function revokeToken(jti?: string): void {
-  if (jti) revokedTokenIds.add(jti);
+  if (jti) revokeTokenInDb(jti);
 }
 
 export function getAdminOverview() {
-  const users = Array.from(usersById.values()).map((u) => u.profile);
+  const users = listAllUserProfiles();
+  const policy = getAdminPolicy();
   return {
     users,
-    policy: adminPolicy,
-    institutionDirectories: INSTITUTION_SSO_DIRECTORY,
+    policy: {
+      requireInstitutionalMfa: policy.requireInstitutionalMfa,
+      allowSelfRegistration: policy.allowSelfRegistration,
+      enforceOrcidForPublish: policy.enforceOrcidForPublish,
+      defaultDataResidency: policy.defaultDataResidency,
+    },
+    institutionDirectories: listInstitutionDirectories(),
     stats: {
       totalUsers: users.length,
       institutionalUsers: users.filter(
@@ -752,7 +1002,7 @@ export function adminUpdateUserAccess(
     mfaEnabled?: boolean;
   }
 ): UserProfile | null {
-  const stored = usersById.get(targetUserId);
+  const stored = getUserById(targetUserId);
   if (!stored) return null;
   if (
     updates.accessTier &&
@@ -766,26 +1016,62 @@ export function adminUpdateUserAccess(
   if (typeof updates.mfaEnabled === 'boolean') {
     stored.profile.mfaEnabled = updates.mfaEnabled;
   }
+  updateUserRecord(stored);
   return stored.profile;
 }
 
-export function adminUpdatePolicy(
-  updates: Partial<AdminPolicySettings>
-): AdminPolicySettings {
-  if (typeof updates.requireInstitutionalMfa === 'boolean') {
-    adminPolicy.requireInstitutionalMfa = updates.requireInstitutionalMfa;
+export function adminUpdatePolicy(updates: Partial<AdminPolicySettings>) {
+  const saved = saveAdminPolicy(updates);
+  return {
+    requireInstitutionalMfa: saved.requireInstitutionalMfa,
+    allowSelfRegistration: saved.allowSelfRegistration,
+    enforceOrcidForPublish: saved.enforceOrcidForPublish,
+    defaultDataResidency: saved.defaultDataResidency,
+  };
+}
+
+export function adminAddDirectory(input: {
+  domain?: string;
+  name?: string;
+  country?: string;
+  protocol?: string;
+}):
+  | { institutionDirectories: InstitutionSsoDirectory[] }
+  | { error: string; status: number } {
+  const domain = (input.domain || '').trim().toLowerCase().replace(/^@/, '');
+  const name = (input.name || '').trim();
+  const country = (input.country || '').trim();
+  const protocol = input.protocol === 'OIDC' ? 'OIDC' : 'SAML 2.0';
+
+  if (!domain || !domain.includes('.') || /\s/.test(domain)) {
+    return { error: 'Enter a valid institutional domain (e.g., mak.ac.ug).', status: 400 };
   }
-  if (typeof updates.allowSelfRegistration === 'boolean') {
-    adminPolicy.allowSelfRegistration = updates.allowSelfRegistration;
+  if (name.length < 2) {
+    return { error: 'Institution name is required.', status: 400 };
   }
-  if (typeof updates.enforceOrcidForPublish === 'boolean') {
-    adminPolicy.enforceOrcidForPublish = updates.enforceOrcidForPublish;
+  if (country.length < 2) {
+    return { error: 'Country is required.', status: 400 };
   }
-  if (
-    typeof updates.defaultDataResidency === 'string' &&
-    updates.defaultDataResidency.trim()
-  ) {
-    adminPolicy.defaultDataResidency = updates.defaultDataResidency.trim();
+
+  const institutionDirectories = upsertInstitutionDirectory({
+    domain,
+    name,
+    country,
+    protocol,
+  });
+  return { institutionDirectories };
+}
+
+export function adminRemoveDirectory(domainRaw: string):
+  | { institutionDirectories: InstitutionSsoDirectory[] }
+  | { error: string; status: number } {
+  const domain = (domainRaw || '').trim().toLowerCase();
+  if (!domain) {
+    return { error: 'Directory domain is required.', status: 400 };
   }
-  return { ...adminPolicy };
+  const result = deleteInstitutionDirectory(domain);
+  if (!result.deleted) {
+    return { error: 'Institution directory not found.', status: 404 };
+  }
+  return { institutionDirectories: result.directories };
 }

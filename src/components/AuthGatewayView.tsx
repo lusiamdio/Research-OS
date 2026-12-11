@@ -12,6 +12,7 @@ import { AFRICAN_COUNTRIES } from '../data/africanCountries';
 import type {
   AuthAccessTier,
   InstitutionSsoDirectory,
+  PlatformPolicyState,
   ResearchInterestOption,
   ResearchRoleOption,
   UserProfile,
@@ -19,8 +20,14 @@ import type {
 import { ResearchNetworkCanvas } from './ResearchNetworkCanvas';
 
 interface AuthGatewayViewProps {
-  onAuthenticated: (token: string, user: UserProfile) => void;
+  onAuthenticated: (
+    token: string,
+    user: UserProfile,
+    policy?: PlatformPolicyState
+  ) => void;
   initialUserForOnboarding?: { token: string; user: UserProfile } | null;
+  skipIntro?: boolean;
+  onOpenDocuments?: (slug?: string) => void;
 }
 
 const ROLE_OPTIONS: ResearchRoleOption[] = [
@@ -66,17 +73,32 @@ const REMEMBERED_EMAIL_KEY = 'research_os_remembered_email_v1';
 export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   onAuthenticated,
   initialUserForOnboarding = null,
+  skipIntro = false,
+  onOpenDocuments,
 }) => {
+  const initialModeFromUrl = (() => {
+    if (initialUserForOnboarding) return 'onboarding' as const;
+    try {
+      const m = new URLSearchParams(window.location.search).get('auth');
+      if (m === 'signup' || m === 'forgot' || m === 'sso_prompt') return m;
+    } catch {
+      // ignore
+    }
+    return 'login' as const;
+  })();
+
   const [showIntro, setShowIntro] = useState<boolean>(
-    !initialUserForOnboarding
+    !initialUserForOnboarding && !skipIntro && initialModeFromUrl === 'login'
   );
   const [gatewayMode, setGatewayMode] = useState<
     'login' | 'signup' | 'forgot' | 'mfa' | 'sso_prompt' | 'onboarding'
-  >(initialUserForOnboarding ? 'onboarding' : 'login');
+  >(initialModeFromUrl);
 
   const [accessTier, setAccessTier] = useState<AuthAccessTier>('individual');
   const [adminConfigured, setAdminConfigured] = useState(false);
   const [adminClaimed, setAdminClaimed] = useState(false);
+  const [allowSelfRegistration, setAllowSelfRegistration] = useState(true);
+  const [requireInstitutionalMfa, setRequireInstitutionalMfa] = useState(false);
   const [directories, setDirectories] = useState<InstitutionSsoDirectory[]>([]);
 
   // Login form state
@@ -164,12 +186,53 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [showIntro]);
 
+  const navigateGatewayMode = (
+    nextMode: 'login' | 'signup' | 'forgot' | 'mfa' | 'sso_prompt' | 'onboarding',
+    push = true
+  ) => {
+    setGatewayMode(nextMode);
+    if (!push) return;
+    try {
+      const url = new URL(window.location.href);
+      if (nextMode === 'signup' || nextMode === 'forgot' || nextMode === 'sso_prompt') {
+        url.searchParams.set('auth', nextMode);
+      } else {
+        url.searchParams.delete('auth');
+      }
+      window.history.pushState({ authMode: nextMode }, '', url.pathname + url.search);
+    } catch {
+      // ignore history errors
+    }
+  };
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (initialUserForOnboarding) return;
+      try {
+        const m = new URLSearchParams(window.location.search).get('auth');
+        if (m === 'signup' || m === 'forgot' || m === 'sso_prompt') {
+          setShowIntro(false);
+          setGatewayMode(m);
+        } else {
+          setGatewayMode('login');
+        }
+        setErrorMsg(null);
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [initialUserForOnboarding]);
+
   useEffect(() => {
     fetch('/api/auth/status')
       .then((r) => r.json())
       .then((data) => {
         setAdminConfigured(Boolean(data.adminConfigured));
         setAdminClaimed(Boolean(data.adminClaimed));
+        setAllowSelfRegistration(data.allowSelfRegistration !== false);
+        setRequireInstitutionalMfa(Boolean(data.requireInstitutionalMfa));
         if (Array.isArray(data.institutionDirectories)) {
           setDirectories(data.institutionDirectories);
           if (data.institutionDirectories[0]?.domain) {
@@ -182,7 +245,11 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       });
   }, []);
 
-  const handleSessionEstablished = (token: string, user: UserProfile) => {
+  const handleSessionEstablished = (
+    token: string,
+    user: UserProfile,
+    policy?: PlatformPolicyState
+  ) => {
     if (!user.onboardingCompleted) {
       setPendingToken(token);
       setPendingUser(user);
@@ -195,7 +262,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       setGatewayMode('onboarding');
       return;
     }
-    onAuthenticated(token, user);
+    onAuthenticated(token, user, policy);
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -215,11 +282,13 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: email.trim(),
           password,
           accessTier,
+          rememberMe,
           organisationDomain:
             accessTier === 'institutional' ? instDomain : undefined,
         }),
@@ -231,11 +300,11 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
         setMfaChallengeId(data.challengeId);
         setMfaPreviewCode(data.previewCode || '');
         setMfaCodeInput('');
-        setGatewayMode('mfa');
+        navigateGatewayMode('mfa', false);
         return;
       }
 
-      handleSessionEstablished(data.token, data.user);
+      handleSessionEstablished(data.token, data.user, data.policy);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Sign-in failed.');
     } finally {
@@ -250,6 +319,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     try {
       const res = await fetch('/api/auth/admin/claim', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fullName: claimName.trim(),
@@ -261,7 +331,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Administrator setup failed.');
       setAdminClaimed(true);
-      onAuthenticated(data.token, data.user);
+      onAuthenticated(data.token, data.user, data.policy);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Setup failed.');
     } finally {
@@ -300,6 +370,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fullName: regName.trim(),
@@ -315,7 +386,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Registration failed.');
-      handleSessionEstablished(data.token, data.user);
+      handleSessionEstablished(data.token, data.user, data.policy);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Registration failed.');
     } finally {
@@ -330,15 +401,17 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     try {
       const res = await fetch('/api/auth/mfa/verify', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           challengeId: mfaChallengeId,
           code: mfaCodeInput.trim(),
+          rememberMe,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'MFA verification failed.');
-      handleSessionEstablished(data.token, data.user);
+      handleSessionEstablished(data.token, data.user, data.policy);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'MFA verification failed.'
@@ -355,6 +428,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     try {
       const res = await fetch('/api/auth/sso', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: ssoProvider,
@@ -368,7 +442,15 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Federated sign-in failed.');
-      handleSessionEstablished(data.token, data.user);
+      if (data.mfaRequired) {
+        if (data.email) setEmail(data.email);
+        setMfaChallengeId(data.challengeId);
+        setMfaPreviewCode(data.previewCode || '');
+        setMfaCodeInput('');
+        navigateGatewayMode('mfa', false);
+        return;
+      }
+      handleSessionEstablished(data.token, data.user, data.policy);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Federated sign-in failed.'
@@ -421,7 +503,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       setResetTokenInput('');
       setResetNewPassword('');
       setResetPreviewToken('');
-      setGatewayMode('login');
+      navigateGatewayMode('login');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Password reset failed.');
     } finally {
@@ -445,6 +527,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     try {
       const res = await fetch('/api/auth/profile', {
         method: 'PATCH',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${pendingToken}`,
@@ -470,7 +553,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   const openSsoPrompt = (provider: 'institutional_sso' | 'orcid') => {
     setErrorMsg(null);
     setSsoProvider(provider);
-    setGatewayMode('sso_prompt');
+    navigateGatewayMode('sso_prompt');
   };
 
   if (showIntro) {
@@ -479,9 +562,11 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
         <ResearchNetworkCanvas />
 
         <div className="relative z-10 flex items-center justify-between gap-6">
-          <span className="text-lg font-bold tracking-tight text-[#F5F6F8] whitespace-nowrap">
-            Research OS
-          </span>
+          <img
+            src="/brand/silacia-logo-light.png"
+            alt="SILACIA"
+            className="h-7 w-auto object-contain shrink-0"
+          />
         </div>
 
         <div className="relative z-10 my-auto py-12 max-w-3xl">
@@ -517,9 +602,11 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
 
         <div className="relative z-10 flex items-center justify-between gap-6">
           <div className="flex items-center gap-3">
-            <span className="text-lg font-bold tracking-tight text-[#F5F6F8] whitespace-nowrap">
-              Research OS
-            </span>
+            <img
+              src="/brand/silacia-logo-light.png"
+              alt="SILACIA"
+              className="h-7 w-auto object-contain shrink-0"
+            />
           </div>
         </div>
 
@@ -547,6 +634,9 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                   type="button"
                   onClick={() => {
                     setAccessTier(tier.id);
+                    if (tier.id !== 'individual' && gatewayMode === 'signup') {
+                      navigateGatewayMode('login');
+                    }
                     setErrorMsg(null);
                   }}
                   className={`pb-1 transition-colors whitespace-nowrap shrink-0 ${
@@ -602,7 +692,11 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                   What best describes your role?
                 </label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {ROLE_OPTIONS.map((roleOpt) => {
+                  {ROLE_OPTIONS.filter(
+                    (roleOpt) =>
+                      pendingUser.accessTier === 'administrator' ||
+                      roleOpt !== 'Institutional administrator'
+                  ).map((roleOpt) => {
                     const selected = onboardRole === roleOpt;
                     return (
                       <button
@@ -724,7 +818,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setGatewayMode('login');
+                    navigateGatewayMode('login');
                     setErrorMsg(null);
                   }}
                   className="px-4 py-3 text-xs font-medium text-slate-600 hover:text-[#101D32]"
@@ -808,7 +902,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setGatewayMode('login');
+                  navigateGatewayMode('login');
                   setErrorMsg(null);
                   setResetNotice('');
                 }}
@@ -923,7 +1017,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setGatewayMode('login');
+                    navigateGatewayMode('login');
                     setErrorMsg(null);
                   }}
                   className="px-4 py-3 text-xs font-medium text-slate-600 hover:text-[#101D32]"
@@ -935,7 +1029,28 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
           )}
 
           {/* SIGN-UP VIEW */}
-          {gatewayMode === 'signup' && (
+          {gatewayMode === 'signup' && !allowSelfRegistration && (
+            <div className="space-y-4">
+              <h2 className="font-serif-editorial text-2xl font-semibold text-[#101D32]">
+                Self-registration is currently closed.
+              </h2>
+              <p className="text-sm text-slate-600 leading-relaxed">
+                Public researcher self-registration has been disabled by your platform administrator. Sign in with an existing account or contact your institutional administrator.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  navigateGatewayMode('login');
+                  setErrorMsg(null);
+                }}
+                className="text-xs font-semibold text-[#4776A8] hover:underline"
+              >
+                Return to sign in
+              </button>
+            </div>
+          )}
+
+          {gatewayMode === 'signup' && allowSelfRegistration && (
             <form onSubmit={handleRegister} className="space-y-4">
               <div className="space-y-1.5">
                 <h2 className="font-serif-editorial text-3xl font-semibold tracking-tight text-[#101D32]">
@@ -943,7 +1058,10 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                 </h2>
                 <p className="text-sm text-slate-600 leading-relaxed">
                   Join a new generation of researchers using artificial intelligence
-                  to explore knowledge, generate insights and advance discovery.
+                  to explore knowledge, generate insights and advance discovery.{' '}
+                  <span className="font-medium text-[#101D32]">
+                    Includes 100,000 free research tokens on first registration.
+                  </span>
                 </p>
               </div>
 
@@ -1096,7 +1214,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setGatewayMode('login');
+                    navigateGatewayMode('login');
                     setErrorMsg(null);
                   }}
                   className="font-semibold text-[#4776A8] hover:underline"
@@ -1260,7 +1378,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                           type="button"
                           onClick={() => {
                             setResetEmail(email);
-                            setGatewayMode('forgot');
+                            navigateGatewayMode('forgot');
                             setErrorMsg(null);
                           }}
                           className="text-xs font-medium text-[#4776A8] hover:underline"
@@ -1289,9 +1407,13 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                         <span>Remember me</span>
                       </label>
                       {accessTier === 'institutional' && (
-                        <span className="text-[#4776A8] font-medium">
+                        <button
+                          type="button"
+                          onClick={() => openSsoPrompt('institutional_sso')}
+                          className="text-[#4776A8] font-medium hover:underline"
+                        >
                           SAML 2.0 / OIDC Ready
-                        </span>
+                        </button>
                       )}
                     </div>
 
@@ -1308,7 +1430,13 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                     </button>
                   </form>
 
-                  {accessTier !== 'administrator' && (
+                  {accessTier === 'institutional' && requireInstitutionalMfa && (
+                    <div className="text-[11px] text-[#101D32] bg-white px-3.5 py-2.5 rounded-lg">
+                      Institutional MFA policy is active: a 6-digit verification challenge is required on sign-in.
+                    </div>
+                  )}
+
+                  {accessTier === 'individual' && (
                     <>
                       <div className="flex items-center gap-3">
                         <div className="h-px flex-1 bg-slate-300/70" />
@@ -1318,38 +1446,55 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                         <div className="h-px flex-1 bg-slate-300/70" />
                       </div>
 
-                      <div className="grid grid-cols-2 gap-3 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => openSsoPrompt('institutional_sso')}
-                          className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 bg-white hover:bg-slate-100 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
-                        >
-                          <Building2 className="w-3.5 h-3.5 text-[#4776A8]" />
-                          Institutional SSO
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openSsoPrompt('orcid')}
-                          className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 bg-white hover:bg-slate-100 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
-                        >
-                          <UserCheck className="w-3.5 h-3.5 text-[#D5B46B]" />
-                          ORCID iD
-                        </button>
+                      <button
+                        type="button"
+                        onClick={() => openSsoPrompt('orcid')}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs bg-white hover:bg-slate-100 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <UserCheck className="w-3.5 h-3.5 text-[#D5B46B]" />
+                        ORCID iD
+                      </button>
+
+                      {allowSelfRegistration ? (
+                        <div className="text-center text-xs text-slate-600 pt-1">
+                          New to the platform?{' '}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigateGatewayMode('signup');
+                              setErrorMsg(null);
+                            }}
+                            className="font-semibold text-[#4776A8] hover:underline"
+                          >
+                            Create an account
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="text-center text-[11px] text-slate-500 pt-1">
+                          Public self-registration is disabled by your administrator.
+                        </p>
+                      )}
+                    </>
+                  )}
+
+                  {accessTier === 'institutional' && (
+                    <>
+                      <div className="flex items-center gap-3">
+                        <div className="h-px flex-1 bg-slate-300/70" />
+                        <span className="text-[11px] font-medium tracking-[0.14em] uppercase text-slate-400">
+                          FEDERATED SSO DIRECTORY
+                        </span>
+                        <div className="h-px flex-1 bg-slate-300/70" />
                       </div>
 
-                      <div className="text-center text-xs text-slate-600 pt-1">
-                        New to the platform?{' '}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setGatewayMode('signup');
-                            setErrorMsg(null);
-                          }}
-                          className="font-semibold text-[#4776A8] hover:underline"
-                        >
-                          Create an account
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openSsoPrompt('institutional_sso')}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs bg-white hover:bg-slate-100 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <Building2 className="w-3.5 h-3.5 text-[#4776A8]" />
+                        Institutional SSO (SAML 2.0 / OIDC)
+                      </button>
                     </>
                   )}
                 </div>
@@ -1358,11 +1503,53 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
           )}
         </div>
 
-        <footer className="text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
-          <span>Secure access · Privacy-first research environment</span>
-          <span className="font-mono-tabular text-slate-400">
-            Research OS Identity
-          </span>
+        <footer className="pt-4 border-t border-slate-200/80 text-[11px] text-slate-500 space-y-2.5">
+          <nav
+            aria-label="Platform governance and legal documents"
+            className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5"
+          >
+            {[
+              { label: 'Platform Documents', slug: undefined },
+              { label: 'Privacy Policy', slug: 'privacy-policy' },
+              { label: 'Cookie Policy', slug: 'cookie-policy' },
+              { label: 'Terms of Service', slug: 'terms-of-service' },
+              { label: 'Acceptable Use', slug: 'acceptable-use-policy' },
+              { label: 'AI Transparency', slug: 'ai-transparency-policy' },
+              { label: 'PAIA Manual', slug: 'paia-manual' },
+            ].map((item) => {
+              const href = item.slug
+                ? `/documents/${item.slug}`
+                : '/documents';
+              return (
+                <a
+                  key={href + item.label}
+                  href={href}
+                  onClick={(e) => {
+                    if (
+                      !onOpenDocuments ||
+                      e.metaKey ||
+                      e.ctrlKey ||
+                      e.shiftKey ||
+                      e.altKey ||
+                      e.button !== 0
+                    ) {
+                      return;
+                    }
+                    e.preventDefault();
+                    onOpenDocuments(item.slug);
+                  }}
+                  className="text-slate-600 hover:text-[#101D32] hover:underline transition-colors whitespace-nowrap"
+                >
+                  {item.label}
+                </a>
+              );
+            })}
+          </nav>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400">
+            <span>Secure access · Privacy-first research environment</span>
+            <span className="font-mono-tabular">SILACIA Identity</span>
+          </div>
         </footer>
       </section>
     </div>

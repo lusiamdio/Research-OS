@@ -113,7 +113,7 @@ export async function searchOpenAlex(
     search: query,
     'per-page': String(limit),
     sort: 'relevance_score:desc',
-    mailto: 'research@meridian-os.org',
+    mailto: 'research@silacia.org',
   });
   if (languageCode) {
     params.set('filter', `language:${languageCode}`);
@@ -238,7 +238,7 @@ export async function searchCrossref(
       signal: controller.signal,
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'MeridianResearchOS/1.0 (mailto:research@meridian-os.org)',
+        'User-Agent': 'SILACIA/1.0 (mailto:research@silacia.org)',
       },
     });
     if (!res.ok) return [];

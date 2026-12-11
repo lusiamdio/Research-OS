@@ -2,13 +2,16 @@ import React, { useEffect, useState } from 'react';
 import {
   Building2,
   Loader2,
+  Plus,
   RefreshCw,
   ShieldCheck,
+  Trash2,
   Users,
 } from 'lucide-react';
 import type {
   AuthAccessTier,
   InstitutionSsoDirectory,
+  PlatformPolicyState,
   ResearchRoleOption,
   UserProfile,
 } from '../types/research';
@@ -16,6 +19,8 @@ import type {
 interface AdminConsoleViewProps {
   sessionToken: string;
   currentUser: UserProfile;
+  onPolicyUpdated?: (policy: PlatformPolicyState) => void;
+  onCurrentUserUpdated?: (user: UserProfile) => void;
 }
 
 interface AdminOverviewData {
@@ -46,14 +51,30 @@ const ROLES: ResearchRoleOption[] = [
   'Institutional administrator',
 ];
 
+const RESIDENCY_OPTIONS = [
+  'Africa & EU Sovereign Isolation',
+  'South Africa Sovereign Node (POPIA)',
+  'Kenya & East Africa Regional Cluster',
+  'European Union Sovereign Cloud (GDPR)',
+  'Global Multi-Region Federated',
+];
+
 export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
   sessionToken,
   currentUser,
+  onPolicyUpdated,
+  onCurrentUserUpdated,
 }) => {
   const [data, setData] = useState<AdminOverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
+
+  const [newDirDomain, setNewDirDomain] = useState('');
+  const [newDirName, setNewDirName] = useState('');
+  const [newDirCountry, setNewDirCountry] = useState('');
+  const [newDirProtocol, setNewDirProtocol] = useState<'SAML 2.0' | 'OIDC'>('SAML 2.0');
+  const [dirBusy, setDirBusy] = useState(false);
 
   const loadOverview = async () => {
     setLoading(true);
@@ -99,6 +120,9 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Role update failed.');
+      if (json.user && json.user.id === currentUser.id) {
+        onCurrentUserUpdated?.(json.user);
+      }
       await loadOverview();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Role update failed.');
@@ -107,12 +131,8 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
     }
   };
 
-  const handleTogglePolicy = async (
-    key:
-      | 'requireInstitutionalMfa'
-      | 'allowSelfRegistration'
-      | 'enforceOrcidForPublish',
-    val: boolean
+  const handleUpdatePolicy = async (
+    updates: Partial<AdminOverviewData['policy']>
   ) => {
     setError(null);
     try {
@@ -122,13 +142,77 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${sessionToken}`,
         },
-        body: JSON.stringify({ [key]: val }),
+        body: JSON.stringify(updates),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Policy update failed.');
       setData((prev) => (prev ? { ...prev, policy: json.policy } : prev));
+      if (json.policy) onPolicyUpdated?.(json.policy);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Policy update failed.');
+    }
+  };
+
+  const handleAddDirectory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newDirDomain.trim() || !newDirName.trim() || !newDirCountry.trim()) return;
+    setDirBusy(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/admin/directories', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({
+          domain: newDirDomain.trim(),
+          name: newDirName.trim(),
+          country: newDirCountry.trim(),
+          protocol: newDirProtocol,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Failed to add directory.');
+      setData((prev) =>
+        prev
+          ? { ...prev, institutionDirectories: json.institutionDirectories }
+          : prev
+      );
+      setNewDirDomain('');
+      setNewDirName('');
+      setNewDirCountry('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add directory.');
+    } finally {
+      setDirBusy(false);
+    }
+  };
+
+  const handleDeleteDirectory = async (domain: string) => {
+    setDirBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/admin/directories/${encodeURIComponent(domain)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        }
+      );
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Failed to remove directory.');
+      setData((prev) =>
+        prev
+          ? { ...prev, institutionDirectories: json.institutionDirectories }
+          : prev
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to remove directory.'
+      );
+    } finally {
+      setDirBusy(false);
     }
   };
 
@@ -231,6 +315,9 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                       <th className="text-left py-2.5 pr-4 font-semibold">
                         Role
                       </th>
+                      <th className="text-right py-2.5 pr-4 font-semibold">
+                        Tokens
+                      </th>
                       <th className="text-right py-2.5 font-semibold">MFA</th>
                     </tr>
                   </thead>
@@ -289,6 +376,11 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                             ))}
                           </select>
                         </td>
+                        <td className="py-3 pr-4 text-right font-mono-tabular text-slate-600 dark:text-slate-300">
+                          {u.accessTier === 'administrator'
+                            ? 'Exempt'
+                            : (u.tokenBalance ?? 0).toLocaleString()}
+                        </td>
                         <td className="py-3 text-right">
                           <button
                             type="button"
@@ -337,10 +429,9 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                       type="checkbox"
                       checked={data.policy.requireInstitutionalMfa}
                       onChange={(e) =>
-                        handleTogglePolicy(
-                          'requireInstitutionalMfa',
-                          e.target.checked
-                        )
+                        handleUpdatePolicy({
+                          requireInstitutionalMfa: e.target.checked,
+                        })
                       }
                       className="mt-1"
                     />
@@ -359,10 +450,9 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                       type="checkbox"
                       checked={data.policy.allowSelfRegistration}
                       onChange={(e) =>
-                        handleTogglePolicy(
-                          'allowSelfRegistration',
-                          e.target.checked
-                        )
+                        handleUpdatePolicy({
+                          allowSelfRegistration: e.target.checked,
+                        })
                       }
                       className="mt-1"
                     />
@@ -381,25 +471,38 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                       type="checkbox"
                       checked={data.policy.enforceOrcidForPublish}
                       onChange={(e) =>
-                        handleTogglePolicy(
-                          'enforceOrcidForPublish',
-                          e.target.checked
-                        )
+                        handleUpdatePolicy({
+                          enforceOrcidForPublish: e.target.checked,
+                        })
                       }
                       className="mt-1"
                     />
                   </label>
 
-                  <div className="pt-2 text-slate-500">
-                    Data Residency:{' '}
-                    <span className="font-medium text-slate-900 dark:text-slate-100">
-                      {data.policy.defaultDataResidency}
-                    </span>
+                  <div className="pt-2 space-y-1.5">
+                    <label className="block text-slate-500">
+                      Data Residency Policy
+                    </label>
+                    <select
+                      value={data.policy.defaultDataResidency}
+                      onChange={(e) =>
+                        handleUpdatePolicy({
+                          defaultDataResidency: e.target.value,
+                        })
+                      }
+                      className="w-full rounded-md bg-slate-100/70 dark:bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                    >
+                      {RESIDENCY_OPTIONS.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
               </section>
 
-              <section className="space-y-3">
+              <section className="space-y-4">
                 <div className="flex items-center gap-2">
                   <Building2 className="w-4 h-4 text-blue-700 dark:text-blue-400" />
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -412,20 +515,83 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                       key={dir.domain}
                       className="flex items-center justify-between gap-2"
                     >
-                      <div>
-                        <div className="font-medium text-slate-900 dark:text-slate-100">
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
                           {dir.name}
                         </div>
                         <div className="font-mono-tabular text-[11px] text-slate-400">
                           {dir.domain} · {dir.country}
                         </div>
                       </div>
-                      <span className="font-mono-tabular text-[11px] text-blue-700 dark:text-blue-400">
-                        {dir.protocol}
-                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono-tabular text-[11px] text-blue-700 dark:text-blue-400">
+                          {dir.protocol}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={dirBusy}
+                          onClick={() => handleDeleteDirectory(dir.domain)}
+                          aria-label={`Remove ${dir.domain}`}
+                          className="p-1 text-slate-400 hover:text-red-600 disabled:opacity-40"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
+
+                <form onSubmit={handleAddDirectory} className="space-y-2 pt-2 text-xs">
+                  <div className="font-medium text-slate-600 dark:text-slate-300">
+                    Register Federated Institution
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      required
+                      value={newDirDomain}
+                      onChange={(e) => setNewDirDomain(e.target.value)}
+                      placeholder="Domain (e.g., mak.ac.ug)"
+                      className="rounded-md bg-slate-100/70 dark:bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                    />
+                    <select
+                      value={newDirProtocol}
+                      onChange={(e) =>
+                        setNewDirProtocol(
+                          e.target.value === 'OIDC' ? 'OIDC' : 'SAML 2.0'
+                        )
+                      }
+                      className="rounded-md bg-slate-100/70 dark:bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                    >
+                      <option value="SAML 2.0">SAML 2.0</option>
+                      <option value="OIDC">OIDC</option>
+                    </select>
+                    <input
+                      type="text"
+                      required
+                      value={newDirName}
+                      onChange={(e) => setNewDirName(e.target.value)}
+                      placeholder="Institution name"
+                      className="rounded-md bg-slate-100/70 dark:bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={newDirCountry}
+                      onChange={(e) => setNewDirCountry(e.target.value)}
+                      placeholder="Country"
+                      className="rounded-md bg-slate-100/70 dark:bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={dirBusy}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-md"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Federation Directory
+                  </button>
+                </form>
               </section>
             </aside>
           </div>

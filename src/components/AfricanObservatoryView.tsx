@@ -15,6 +15,16 @@ import type {
 } from '../types/research';
 
 interface AfricanObservatoryViewProps {
+  sessionToken: string;
+  initialIso3?: string;
+  initialMode?: 'profile' | 'compare';
+  initialCompareIso3?: string[];
+  onRouteChange?: (opts: {
+    iso3?: string;
+    mode?: 'profile' | 'compare';
+    compareIso3List?: string[];
+  }) => void;
+  onDiscoverInstitution?: (instName: string) => void;
   onLaunchResearch: (params: {
     question: string;
     methodology: ResearchMethodology;
@@ -58,17 +68,23 @@ function MiniSparkline({ series }: { series: Array<{ year: number; value: number
 }
 
 export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
+  sessionToken,
+  initialIso3 = 'KEN',
+  initialMode = 'profile',
+  initialCompareIso3,
+  onRouteChange,
+  onDiscoverInstitution,
   onLaunchResearch,
 }) => {
   const [regionFilter, setRegionFilter] = useState<AfricanRegion | 'All'>('All');
   const [searchTerm, setSearchTerm] = useState('');
-  const [selectedIso3, setSelectedIso3] = useState<string>('KEN');
-  const [compareIso3List, setCompareIso3List] = useState<string[]>([
-    'ZAF',
-    'KEN',
-    'NGA',
-  ]);
-  const [mode, setMode] = useState<'profile' | 'compare'>('profile');
+  const [selectedIso3, setSelectedIso3] = useState<string>(initialIso3 || 'KEN');
+  const [compareIso3List, setCompareIso3List] = useState<string[]>(
+    initialCompareIso3 && initialCompareIso3.length > 0
+      ? initialCompareIso3
+      : ['ZAF', 'KEN', 'NGA']
+  );
+  const [mode, setMode] = useState<'profile' | 'compare'>(initialMode);
 
   const [profile, setProfile] = useState<CountryObservatoryProfile | null>(null);
   const [compareProfiles, setCompareProfiles] = useState<
@@ -77,6 +93,20 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
   const [loading, setLoading] = useState(false);
   const [briefLoading, setBriefLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialIso3) setSelectedIso3(initialIso3);
+  }, [initialIso3]);
+
+  useEffect(() => {
+    if (initialMode) setMode(initialMode);
+  }, [initialMode]);
+
+  useEffect(() => {
+    if (initialCompareIso3 && initialCompareIso3.length > 0) {
+      setCompareIso3List(initialCompareIso3);
+    }
+  }, [initialCompareIso3]);
 
   const filteredCountries = AFRICAN_COUNTRIES.filter((c) => {
     const matchesRegion = regionFilter === 'All' || c.region === regionFilter;
@@ -97,7 +127,10 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
     try {
       const res = await fetch('/api/observatory/country', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
         body: JSON.stringify({ iso3, includeBrief }),
       });
       const data = await res.json();
@@ -118,7 +151,10 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
     try {
       const res = await fetch('/api/observatory/compare', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
         body: JSON.stringify({ iso3List: isoList }),
       });
       const data = await res.json();
@@ -141,10 +177,13 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
 
   const toggleCompareCountry = (iso3: string) => {
     setCompareIso3List((prev) => {
-      if (prev.includes(iso3)) {
-        return prev.length > 1 ? prev.filter((c) => c !== iso3) : prev;
-      }
-      return [...prev.slice(-2), iso3];
+      const next = prev.includes(iso3)
+        ? prev.length > 1
+          ? prev.filter((c) => c !== iso3)
+          : prev
+        : [...prev.slice(-2), iso3];
+      onRouteChange?.({ mode: 'compare', compareIso3List: next });
+      return next;
     });
   };
 
@@ -163,7 +202,10 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
         <div className="flex items-center gap-5 text-xs shrink-0">
           <button
             type="button"
-            onClick={() => setMode('profile')}
+            onClick={() => {
+              setMode('profile');
+              onRouteChange?.({ mode: 'profile', iso3: selectedIso3 });
+            }}
             className={`font-medium transition-colors ${
               mode === 'profile'
                 ? 'text-blue-700 dark:text-blue-400 font-semibold'
@@ -174,7 +216,13 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setMode('compare')}
+            onClick={() => {
+              setMode('compare');
+              onRouteChange?.({
+                mode: 'compare',
+                compareIso3List,
+              });
+            }}
             className={`font-medium transition-colors ${
               mode === 'compare'
                 ? 'text-blue-700 dark:text-blue-400 font-semibold'
@@ -232,6 +280,7 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
                   onClick={() => {
                     if (mode === 'profile') {
                       setSelectedIso3(c.iso3);
+                      onRouteChange?.({ mode: 'profile', iso3: c.iso3 });
                     } else {
                       toggleCompareCountry(c.iso3);
                     }
@@ -466,13 +515,31 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
                 </div>
 
                 {profile.researchMetrics.topInstitutions.length > 0 && (
-                  <div className="text-xs text-slate-600 dark:text-slate-400">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-600 dark:text-slate-400">
                     <span className="font-semibold text-slate-800 dark:text-slate-200">
-                      Leading Institutions:{' '}
+                      Leading Institutions:
                     </span>
-                    {profile.researchMetrics.topInstitutions
-                      .map((i) => `${i.name} (${i.worksCount.toLocaleString()})`)
-                      .join(' · ')}
+                    {profile.researchMetrics.topInstitutions.map((inst) => (
+                      <button
+                        key={inst.name}
+                        type="button"
+                        onClick={() => {
+                          if (onDiscoverInstitution) {
+                            onDiscoverInstitution(inst.name);
+                          } else {
+                            onLaunchResearch({
+                              question: `Analyze research output, thematic strengths, and policy collaborations of ${inst.name} in ${profile.country.name}.`,
+                              methodology: 'scoping_review',
+                              africaFirst: true,
+                              multilingual: false,
+                            });
+                          }
+                        }}
+                        className="text-blue-700 dark:text-blue-400 hover:underline text-left"
+                      >
+                        {inst.name} ({inst.worksCount.toLocaleString()})
+                      </button>
+                    ))}
                   </div>
                 )}
 
