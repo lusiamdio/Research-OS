@@ -4,7 +4,6 @@ import {
   Building2,
   Check,
   CheckCircle2,
-  KeyRound,
   Loader2,
   ShieldCheck,
   UserCheck,
@@ -478,35 +477,25 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
             <span className="text-lg font-bold tracking-tight text-[#F5F6F8] whitespace-nowrap">
               Research OS
             </span>
-            <span className="text-xs text-[#D5B46B] tracking-widest uppercase font-medium whitespace-nowrap">
-              Research Intelligence
-            </span>
           </div>
         </div>
 
-        <div className="relative z-10 my-auto py-12 max-w-2xl space-y-6">
-          <h1 className="font-serif-editorial text-3xl sm:text-4xl lg:text-[2.75rem] font-normal leading-[1.15] tracking-tight text-[#F5F6F8] text-balance">
-            Research begins with a question. Discovery begins with intelligence.
-          </h1>
-          <p className="text-sm sm:text-base text-slate-300 leading-relaxed max-w-xl">
+        <div className="relative z-10 my-auto py-12 max-w-xl">
+          <p className="font-serif-editorial text-xl sm:text-2xl text-slate-200 leading-relaxed">
             An integrated AI research environment designed to help researchers,
             universities and institutions discover knowledge, verify evidence
             and accelerate scientific progress.
           </p>
         </div>
 
-        <div className="relative z-10 pt-4">
-          <p className="text-[11px] tracking-[0.18em] uppercase text-[#D5B46B]/90 font-medium">
-            GLOBAL RESEARCH INTELLIGENCE · EVIDENCE-DRIVEN AI · INSTITUTIONAL KNOWLEDGE
-          </p>
-        </div>
+        <div aria-hidden="true" />
       </section>
 
       {/* Right Panel (~45%): Clean Academic White Authentication & Onboarding */}
       <section className="lg:w-[45%] min-h-screen bg-[#F5F6F8] text-[#101D32] flex flex-col justify-between px-6 py-10 sm:px-12 lg:px-16">
         <div className="flex items-center justify-between gap-4">
           <span className="text-xs font-semibold tracking-[0.14em] uppercase text-[#4776A8] whitespace-nowrap">
-            Research Intelligence · Secure Access
+            Secure Access
           </span>
 
           {(gatewayMode === 'login' || gatewayMode === 'signup') && (
@@ -1140,10 +1129,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
               !adminClaimed ? (
                 <form onSubmit={handleClaimAdmin} className="space-y-5">
                   <div className="space-y-2">
-                    <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-[0.12em] text-[#4776A8]">
-                      <KeyRound className="w-3.5 h-3.5" />
-                      Initial Administrator Setup
-                    </div>
                     <h2 className="font-serif-editorial text-3xl font-semibold text-[#101D32]">
                       Claim Governance Access.
                     </h2>
