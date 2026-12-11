@@ -11,8 +11,32 @@ import {
 import { formatGeminiError, getGeminiClient, withRetry } from './server/gemini.ts';
 import { chunkDocumentText } from './server/rag.ts';
 import { getCountryObservatoryProfile } from './server/observatory.ts';
+import {
+  adminUpdatePolicy,
+  adminUpdateUserAccess,
+  claimInitialAdminAccount,
+  completePasswordReset,
+  getAdminOverview,
+  getAuthGatewayStatus,
+  loginWithCredentials,
+  loginWithFederatedIdentity,
+  registerResearcherAccount,
+  requestPasswordReset,
+  requireAdmin,
+  requireAuth,
+  revokeToken,
+  updateUserProfile,
+  verifyMfaChallenge,
+  type AuthenticatedRequest,
+} from './server/auth.ts';
 import { AFRICAN_COUNTRIES } from './src/data/africanCountries.ts';
-import type { LibraryDocument, ResearchMethodology } from './src/types/research.ts';
+import type {
+  AuthAccessTier,
+  LibraryDocument,
+  ResearchInterestOption,
+  ResearchMethodology,
+  ResearchRoleOption,
+} from './src/types/research.ts';
 
 async function startServer() {
   const app = express();
@@ -30,6 +54,275 @@ async function startServer() {
       ),
     });
   });
+
+  // --- Research Intelligence Gateway & RBAC Endpoints ---
+  app.get('/api/auth/status', (_req, res) => {
+    res.json(getAuthGatewayStatus());
+  });
+
+  app.post('/api/auth/admin/claim', (req, res) => {
+    const body = req.body as {
+      fullName?: string;
+      email?: string;
+      password?: string;
+      organisation?: string;
+      country?: string;
+    };
+    const result = claimInitialAdminAccount({
+      fullName: body.fullName || '',
+      email: body.email || '',
+      password: body.password || '',
+      organisation: body.organisation || '',
+      country: body.country,
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/auth/register', (req, res) => {
+    const body = req.body as {
+      fullName?: string;
+      email?: string;
+      password?: string;
+      country?: string;
+      organisation?: string;
+      role?: ResearchRoleOption;
+      orcidId?: string;
+      orcidVerifiedName?: string;
+      accessTier?: AuthAccessTier;
+    };
+    const result = registerResearcherAccount({
+      fullName: body.fullName || '',
+      email: body.email || '',
+      password: body.password || '',
+      country: body.country || 'Kenya',
+      organisation: body.organisation || '',
+      role: body.role || 'Academic researcher',
+      orcidId: body.orcidId,
+      orcidVerifiedName: body.orcidVerifiedName,
+      accessTier: body.accessTier,
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const body = req.body as {
+      email?: string;
+      password?: string;
+      accessTier?: AuthAccessTier;
+      organisationDomain?: string;
+    };
+    const result = loginWithCredentials({
+      email: body.email || '',
+      password: body.password || '',
+      accessTier: body.accessTier || 'individual',
+      organisationDomain: body.organisationDomain,
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/auth/mfa/verify', (req, res) => {
+    const body = req.body as { challengeId?: string; code?: string };
+    const result = verifyMfaChallenge({
+      challengeId: body.challengeId || '',
+      code: body.code || '',
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/auth/sso', (req, res) => {
+    const body = req.body as {
+      provider?: 'google' | 'microsoft' | 'institutional_sso' | 'orcid';
+      email?: string;
+      fullName?: string;
+      organisation?: string;
+      country?: string;
+      orcidId?: string;
+      orcidVerifiedName?: string;
+      domain?: string;
+    };
+    if (
+      !body.provider ||
+      !['google', 'microsoft', 'institutional_sso', 'orcid'].includes(
+        body.provider
+      )
+    ) {
+      res.status(400).json({ error: 'Unsupported identity provider.' });
+      return;
+    }
+    const result = loginWithFederatedIdentity({
+      provider: body.provider,
+      email: body.email,
+      fullName: body.fullName,
+      organisation: body.organisation,
+      country: body.country,
+      orcidId: body.orcidId,
+      orcidVerifiedName: body.orcidVerifiedName,
+      domain: body.domain,
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/auth/forgot-password', (req, res) => {
+    const { email } = req.body as { email?: string };
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    res.json(requestPasswordReset(email));
+  });
+
+  app.post('/api/auth/reset-password', (req, res) => {
+    const { token, newPassword } = req.body as {
+      token?: string;
+      newPassword?: string;
+    };
+    const result = completePasswordReset({
+      token: token || '',
+      newPassword: newPassword || '',
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/auth/orcid/verify', async (req, res) => {
+    const { orcidId } = req.body as { orcidId?: string };
+    const cleaned = (orcidId || '').trim().toUpperCase();
+    if (!/^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/.test(cleaned)) {
+      res.status(400).json({
+        error: 'ORCID iD must match the 16-digit format (e.g., 0000-0002-1825-0097).',
+      });
+      return;
+    }
+    try {
+      const orcidRes = await fetch(
+        `https://pub.orcid.org/v3.0/${encodeURIComponent(cleaned)}/person`,
+        { headers: { Accept: 'application/json' } }
+      );
+      if (!orcidRes.ok) {
+        res.status(404).json({
+          error: 'ORCID iD could not be located in the public ORCID registry.',
+        });
+        return;
+      }
+      const data = (await orcidRes.json()) as {
+        name?: {
+          'credit-name'?: { value?: string };
+          'given-names'?: { value?: string };
+          'family-name'?: { value?: string };
+        };
+      };
+      const credit = data.name?.['credit-name']?.value;
+      const given = data.name?.['given-names']?.value || '';
+      const family = data.name?.['family-name']?.value || '';
+      const verifiedName = (credit || `${given} ${family}`).trim() || cleaned;
+      res.json({ orcidId: cleaned, verifiedName });
+    } catch {
+      res.status(502).json({
+        error: 'Unable to reach public ORCID registry at the moment.',
+      });
+    }
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ user: req.authUser });
+  });
+
+  app.patch(
+    '/api/auth/profile',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const body = req.body as {
+        role?: ResearchRoleOption;
+        interests?: ResearchInterestOption[];
+        orcidId?: string;
+        orcidVerifiedName?: string;
+        mfaEnabled?: boolean;
+        onboardingCompleted?: boolean;
+        organisation?: string;
+        country?: string;
+      };
+      const updated = updateUserProfile(req.authUser!.id, body);
+      if (!updated) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+      res.json({ user: updated });
+    }
+  );
+
+  app.post(
+    '/api/auth/logout',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      revokeToken(req.authTokenJti);
+      res.json({ ok: true });
+    }
+  );
+
+  app.get(
+    '/api/admin/overview',
+    requireAuth,
+    requireAdmin,
+    (_req: AuthenticatedRequest, res) => {
+      res.json(getAdminOverview());
+    }
+  );
+
+  app.patch(
+    '/api/admin/users/:id/access',
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res) => {
+      const { accessTier, role, mfaEnabled } = req.body as {
+        accessTier?: AuthAccessTier;
+        role?: ResearchRoleOption;
+        mfaEnabled?: boolean;
+      };
+      const updated = adminUpdateUserAccess(req.params.id, {
+        accessTier,
+        role,
+        mfaEnabled,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      res.json({ user: updated });
+    }
+  );
+
+  app.patch(
+    '/api/admin/policy',
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res) => {
+      const policy = adminUpdatePolicy(req.body || {});
+      res.json({ policy });
+    }
+  );
 
   // Federated & Multilingual Discovery
   app.post('/api/discover', async (req, res) => {

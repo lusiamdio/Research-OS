@@ -298,6 +298,59 @@ export interface ReaderTypographySettings {
   lineSpacing: ReaderLineSpacing;
 }
 
+export type AuthAccessTier = 'individual' | 'institutional' | 'administrator';
+
+export type ResearchRoleOption =
+  | 'Academic researcher'
+  | 'University student'
+  | 'Research professional'
+  | 'Policy analyst'
+  | 'Government official'
+  | 'Corporate R&D professional'
+  | 'Institutional administrator';
+
+export type ResearchInterestOption =
+  | 'Artificial Intelligence'
+  | 'Public Policy'
+  | 'Economics'
+  | 'Governance'
+  | 'Education'
+  | 'Climate & Sustainability'
+  | 'Health Sciences'
+  | 'International Relations'
+  | 'Engineering'
+  | 'Social Sciences';
+
+export interface UserProfile {
+  id: string;
+  fullName: string;
+  email: string;
+  country: string;
+  organisation: string;
+  role: ResearchRoleOption;
+  accessTier: AuthAccessTier;
+  interests: ResearchInterestOption[];
+  orcidId?: string;
+  orcidVerifiedName?: string;
+  mfaEnabled: boolean;
+  onboardingCompleted: boolean;
+  ssoProvider?:
+    | 'credentials'
+    | 'google'
+    | 'microsoft'
+    | 'institutional_sso'
+    | 'orcid';
+  createdAt: string;
+  lastLoginAt: string;
+}
+
+export interface InstitutionSsoDirectory {
+  domain: string;
+  name: string;
+  country: string;
+  protocol: 'SAML 2.0' | 'OIDC';
+}
+
 export type WorkspaceView =
   | 'command_centre'
   | 'discover'
@@ -306,4 +359,5 @@ export type WorkspaceView =
   | 'data_lab'
   | 'research_studio'
   | 'knowledge_library'
-  | 'architecture';
+  | 'architecture'
+  | 'admin_console';

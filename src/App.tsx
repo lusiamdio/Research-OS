@@ -6,11 +6,13 @@ import {
   FileText,
   Globe,
   Layers,
+  LogOut,
   Moon,
   Network,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  ShieldCheck,
   Sun,
   Terminal,
 } from 'lucide-react';
@@ -21,9 +23,12 @@ import type {
   ReaderTypographySettings,
   ResearchDossier,
   ResearchMethodology,
+  UserProfile,
   WorkspaceView,
 } from './types/research';
 import type { PipelineEvent } from '../server/agents';
+import { AuthGatewayView } from './components/AuthGatewayView';
+import { AdminConsoleView } from './components/AdminConsoleView';
 import { CommandCentreView } from './components/CommandCentreView';
 import { DiscoverView } from './components/DiscoverView';
 import { AfricanObservatoryView } from './components/AfricanObservatoryView';
@@ -97,6 +102,11 @@ export default function App() {
       fontSize: 'md',
       lineSpacing: 'standard',
     })
+  );
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [restorationNotice, setRestorationNotice] = useState<string | null>(
+    null
   );
   const [isRunning, setIsRunning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -306,7 +316,87 @@ export default function App() {
     );
   };
 
-  const currentNav = NAV_ITEMS.find((n) => n.id === view);
+  const handleAuthenticated = (token: string, user: UserProfile) => {
+    setSessionToken(token);
+    setCurrentUser(user);
+    if (user.accessTier === 'administrator') {
+      setView('admin_console');
+    } else {
+      setView('command_centre');
+    }
+    if (dossiers.length > 0 || libraryDocuments.length > 0 || datasets.length > 0) {
+      setRestorationNotice(
+        `Workspace restored for ${user.fullName}: ${dossiers.length} dossiers, ${libraryDocuments.length} library documents, ${datasets.length} datasets.`
+      );
+    } else {
+      setRestorationNotice(
+        `Research environment configured for ${user.role} (${user.organisation}).`
+      );
+    }
+  };
+
+  const handleToggleMfa = async () => {
+    if (!sessionToken || !currentUser) return;
+    try {
+      const res = await fetch('/api/auth/profile', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ mfaEnabled: !currentUser.mfaEnabled }),
+      });
+      const data = await res.json();
+      if (res.ok && data.user) {
+        setCurrentUser(data.user);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (sessionToken) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        });
+      } catch {
+        // ignore network errors on logout
+      }
+    }
+    setSessionToken(null);
+    setCurrentUser(null);
+    setRestorationNotice(null);
+  };
+
+  if (!sessionToken || !currentUser || !currentUser.onboardingCompleted) {
+    return (
+      <AuthGatewayView
+        onAuthenticated={handleAuthenticated}
+        initialUserForOnboarding={
+          sessionToken && currentUser && !currentUser.onboardingCompleted
+            ? { token: sessionToken, user: currentUser }
+            : null
+        }
+      />
+    );
+  }
+
+  const visibleNavItems =
+    currentUser.accessTier === 'administrator'
+      ? [
+          ...NAV_ITEMS,
+          {
+            id: 'admin_console' as WorkspaceView,
+            label: 'Admin Console',
+            icon: ShieldCheck,
+          },
+        ]
+      : NAV_ITEMS;
+
+  const currentNav = visibleNavItems.find((n) => n.id === view);
 
   return (
     <div className="min-h-screen w-full bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -365,7 +455,7 @@ export default function App() {
           className="fixed left-4 top-1/2 -translate-y-1/2 z-40 w-48 max-h-[82vh] overflow-y-auto py-3 px-2 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md lg:bg-transparent lg:dark:bg-transparent lg:backdrop-blur-none rounded-xl print:hidden transition-opacity duration-200"
         >
           <nav className="space-y-0.5">
-            {NAV_ITEMS.map((item) => {
+            {visibleNavItems.map((item) => {
               const Icon = item.icon;
               const active = view === item.id;
               return (
@@ -414,6 +504,36 @@ export default function App() {
               ))}
             </div>
           )}
+
+          <div className="mt-5 pt-4 px-3 space-y-2">
+            <div className="text-[11px] font-semibold text-slate-900 dark:text-slate-100 truncate">
+              {currentUser.fullName}
+            </div>
+            <div className="text-[10px] text-slate-400 truncate">
+              {currentUser.organisation} · {currentUser.accessTier}
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
+              <button
+                type="button"
+                onClick={handleToggleMfa}
+                className={`font-medium transition-colors ${
+                  currentUser.mfaEnabled
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                {currentUser.mfaEnabled ? 'MFA: On' : 'Enable MFA'}
+              </button>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="inline-flex items-center gap-1 text-slate-500 hover:text-red-600 transition-colors"
+              >
+                <LogOut className="w-3 h-3" />
+                Sign out
+              </button>
+            </div>
+          </div>
         </aside>
       )}
 
@@ -423,6 +543,18 @@ export default function App() {
           menuOpen ? 'lg:pl-56' : ''
         }`}
       >
+        {restorationNotice && (
+          <div className="mb-6 flex items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400 print:hidden">
+            <span>{restorationNotice}</span>
+            <button
+              type="button"
+              onClick={() => setRestorationNotice(null)}
+              className="text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {view === 'command_centre' && (
           <CommandCentreView
             activeDossier={activeDossier}
@@ -495,6 +627,14 @@ export default function App() {
         )}
 
         {view === 'architecture' && <ArchitectureView />}
+
+        {view === 'admin_console' &&
+          currentUser.accessTier === 'administrator' && (
+            <AdminConsoleView
+              sessionToken={sessionToken}
+              currentUser={currentUser}
+            />
+          )}
       </main>
     </div>
   );
