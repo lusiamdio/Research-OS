@@ -21,6 +21,8 @@ import {
   clearSessionCookie,
   completePasswordReset,
   completeVerifiedOrcidLogin,
+  completeVerifiedOryLogin,
+  deleteOwnAccount,
   getAdminOverview,
   getAuthGatewayStatus,
   getPublicPolicySummary,
@@ -53,13 +55,25 @@ import {
   isOrcidOauthConfigured,
   renderOAuthCallbackHtml,
 } from './server/oauth.ts';
+import {
+  ORY_CALLBACK_PATH,
+  ORY_STATE_COOKIE_NAME,
+  buildOryAuthorizeUrl,
+  consumeOryOAuthState,
+  createOryOAuthState,
+  exchangeOryCodeAndFetchProfile,
+  getOryEndpoints,
+  isOrySsoConfigured,
+} from './server/ory.ts';
 import { checkRateLimit, getClientIp } from './server/rateLimit.ts';
 import {
   deleteUserDataset,
   deleteUserDocument,
   deleteUserDossier,
+  getDatabaseMode,
   getStripeCheckoutOrder,
   getTokenTransactionById,
+  isSupabaseConfigured,
   listUserDatasets,
   listUserDocuments,
   listUserDossiers,
@@ -103,6 +117,18 @@ import type {
   ResearchRoleOption,
 } from './src/types/research.ts';
 
+type AsyncRouteHandler = (
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+) => unknown | Promise<unknown>;
+
+const asyncHandler =
+  (fn: AsyncRouteHandler): express.RequestHandler =>
+  (req, res, next) => {
+    Promise.resolve(fn(req as AuthenticatedRequest, res, next)).catch(next);
+  };
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -112,7 +138,7 @@ async function startServer() {
   app.post(
     '/api/stripe/webhook',
     express.raw({ type: 'application/json', limit: '1mb' }),
-    (req, res) => {
+    asyncHandler(async (req, res) => {
       const stripe = getStripeClient();
       const webhookSecret = getStripeWebhookSecret();
       if (!stripe || !isStripeWebhookConfigured()) {
@@ -173,7 +199,7 @@ async function startServer() {
               ? session.payment_intent
               : session.payment_intent?.id ?? null;
 
-          const fulfilled = fulfillVerifiedStripePayment({
+          const fulfilled = await fulfillVerifiedStripePayment({
             stripeSessionId: session.id,
             userId: metaUserId,
             paymentIntentId,
@@ -201,24 +227,32 @@ async function startServer() {
 
         if (event.type === 'checkout.session.expired') {
           const session = event.data.object as Stripe.Checkout.Session;
-          if (session.id) expireOrFailStripeOrder(session.id, 'expired');
+          if (session.id) await expireOrFailStripeOrder(session.id, 'expired');
           res.json({ received: true });
           return;
         }
 
         if (event.type === 'checkout.session.async_payment_failed') {
           const session = event.data.object as Stripe.Checkout.Session;
-          if (session.id) expireOrFailStripeOrder(session.id, 'failed');
+          if (session.id) await expireOrFailStripeOrder(session.id, 'failed');
           res.json({ received: true });
           return;
         }
 
         res.json({ received: true });
       } catch (err) {
-        console.error('Stripe webhook processing error:', err instanceof Error ? err.message : 'unknown');
+        const errName = err instanceof Error ? err.name : 'UnknownError';
+        const errCode =
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          typeof (err as { code?: unknown }).code === 'string'
+            ? (err as { code: string }).code
+            : 'none';
+        console.error(`Stripe webhook processing error (${errName}, code=${errCode})`);
         res.status(500).json({ error: 'Failed to process Stripe webhook.' });
       }
-    }
+    })
   );
 
   app.use(express.json({ limit: '18mb' }));
@@ -254,131 +288,157 @@ async function startServer() {
       sessionSecretConfigured: isSessionSecretConfigured(),
       emailConfigured: isEmailConfigured(),
       orcidOauthConfigured: isOrcidOauthConfigured(),
+      institutionalSsoConfigured: isOrySsoConfigured(),
+      orySsoConfigured: isOrySsoConfigured(),
+      supabaseConfigured: isSupabaseConfigured(),
+      databaseMode: getDatabaseMode(),
     });
   });
 
   // --- Research Intelligence Gateway & RBAC Endpoints ---
-  app.get('/api/auth/status', (_req, res) => {
-    res.json(getAuthGatewayStatus());
-  });
+  app.get(
+    '/api/auth/status',
+    asyncHandler(async (_req, res) => {
+      res.json(await getAuthGatewayStatus());
+    })
+  );
 
-  app.post('/api/auth/admin/claim', (req, res) => {
-    if (!enforceRateLimit(req, res, `claim:${getClientIp(req)}`, 10, 3600_000)) {
-      return;
-    }
-    const body = (req.body || {}) as {
-      fullName?: string;
-      email?: string;
-      password?: string;
-      organisation?: string;
-      country?: string;
-    };
-    const result = claimInitialAdminAccount({
-      fullName: String(body.fullName || ''),
-      email: String(body.email || ''),
-      password: String(body.password || ''),
-      organisation: String(body.organisation || ''),
-      country: typeof body.country === 'string' ? body.country : undefined,
-    });
-    if ('error' in result) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-    setSessionCookie(req, res, result.token, true);
-    res.json({ ...result, policy: getPublicPolicySummary() });
-  });
+  app.post(
+    '/api/auth/admin/claim',
+    asyncHandler(async (req, res) => {
+      if (!enforceRateLimit(req, res, `claim:${getClientIp(req)}`, 10, 3600_000)) {
+        return;
+      }
+      const body = (req.body || {}) as {
+        fullName?: string;
+        email?: string;
+        password?: string;
+        organisation?: string;
+        country?: string;
+      };
+      const result = await claimInitialAdminAccount({
+        fullName: String(body.fullName || ''),
+        email: String(body.email || ''),
+        password: String(body.password || ''),
+        organisation: String(body.organisation || ''),
+        country: typeof body.country === 'string' ? body.country : undefined,
+      });
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      setSessionCookie(req, res, result.token, true);
+      res.json({ ...result, policy: await getPublicPolicySummary() });
+    })
+  );
 
-  app.post('/api/auth/register', (req, res) => {
-    if (!enforceRateLimit(req, res, `reg:${getClientIp(req)}`, 20, 3600_000)) {
-      return;
-    }
-    const body = (req.body || {}) as {
-      fullName?: string;
-      email?: string;
-      password?: string;
-      country?: string;
-      organisation?: string;
-      role?: ResearchRoleOption;
-      orcidId?: string;
-      orcidVerifiedName?: string;
-    };
-    const result = registerResearcherAccount({
-      fullName: String(body.fullName || ''),
-      email: String(body.email || ''),
-      password: String(body.password || ''),
-      country: String(body.country || 'South Africa'),
-      organisation: String(body.organisation || ''),
-      role: body.role || 'Academic researcher',
-      orcidId: typeof body.orcidId === 'string' ? body.orcidId : undefined,
-      orcidVerifiedName:
-        typeof body.orcidVerifiedName === 'string'
-          ? body.orcidVerifiedName
-          : undefined,
-    });
-    if ('error' in result) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-    setSessionCookie(req, res, result.token, true);
-    res.json({ ...result, policy: getPublicPolicySummary() });
-  });
+  app.post(
+    '/api/auth/register',
+    asyncHandler(async (req, res) => {
+      if (!enforceRateLimit(req, res, `reg:${getClientIp(req)}`, 20, 3600_000)) {
+        return;
+      }
+      const body = (req.body || {}) as {
+        fullName?: string;
+        email?: string;
+        password?: string;
+        country?: string;
+        organisation?: string;
+        role?: ResearchRoleOption;
+        orcidId?: string;
+        orcidVerifiedName?: string;
+      };
+      const result = await registerResearcherAccount({
+        fullName: String(body.fullName || ''),
+        email: String(body.email || ''),
+        password: String(body.password || ''),
+        country: String(body.country || 'South Africa'),
+        organisation: String(body.organisation || ''),
+        role: body.role || 'Academic researcher',
+        orcidId: typeof body.orcidId === 'string' ? body.orcidId : undefined,
+        orcidVerifiedName:
+          typeof body.orcidVerifiedName === 'string'
+            ? body.orcidVerifiedName
+            : undefined,
+      });
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      setSessionCookie(req, res, result.token, true);
+      res.json({ ...result, policy: await getPublicPolicySummary() });
+    })
+  );
 
-  app.post('/api/auth/login', async (req, res) => {
-    const ip = getClientIp(req);
-    if (!enforceRateLimit(req, res, `login_ip:${ip}`, 30, 900_000)) {
-      return;
-    }
-    const body = (req.body || {}) as {
-      email?: string;
-      password?: string;
-      accessTier?: AuthAccessTier;
-      rememberMe?: boolean;
-    };
-    const normalizedEmail = String(body.email || '').trim().toLowerCase();
-    if (
-      normalizedEmail &&
-      !enforceRateLimit(req, res, `login_email:${normalizedEmail}`, 15, 900_000)
-    ) {
-      return;
-    }
-    const result = await loginWithCredentials({
-      email: normalizedEmail,
-      password: String(body.password || ''),
-      accessTier: body.accessTier || 'individual',
-    });
-    if ('error' in result) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-    if ('token' in result && result.token) {
+  app.post(
+    '/api/auth/login',
+    asyncHandler(async (req, res) => {
+      const ip = getClientIp(req);
+      if (!enforceRateLimit(req, res, `login_ip:${ip}`, 30, 900_000)) {
+        return;
+      }
+      const body = (req.body || {}) as {
+        email?: string;
+        password?: string;
+        accessTier?: AuthAccessTier;
+        rememberMe?: boolean;
+      };
+      const normalizedEmail = String(body.email || '').trim().toLowerCase();
+      if (
+        normalizedEmail &&
+        !enforceRateLimit(req, res, `login_email:${normalizedEmail}`, 15, 900_000)
+      ) {
+        return;
+      }
+      const result = await loginWithCredentials({
+        email: normalizedEmail,
+        password: String(body.password || ''),
+        accessTier: body.accessTier || 'individual',
+      });
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      if ('token' in result && result.token) {
+        setSessionCookie(req, res, result.token, body.rememberMe !== false);
+      }
+      res.json({ ...result, policy: await getPublicPolicySummary() });
+    })
+  );
+
+  app.post(
+    '/api/auth/mfa/verify',
+    asyncHandler(async (req, res) => {
+      if (!enforceRateLimit(req, res, `mfa:${getClientIp(req)}`, 20, 900_000)) {
+        return;
+      }
+      const body = (req.body || {}) as {
+        challengeId?: string;
+        code?: string;
+        rememberMe?: boolean;
+      };
+      const result = await verifyMfaChallenge({
+        challengeId: String(body.challengeId || ''),
+        code: String(body.code || ''),
+      });
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
       setSessionCookie(req, res, result.token, body.rememberMe !== false);
-    }
-    res.json({ ...result, policy: getPublicPolicySummary() });
-  });
-
-  app.post('/api/auth/mfa/verify', (req, res) => {
-    if (!enforceRateLimit(req, res, `mfa:${getClientIp(req)}`, 20, 900_000)) {
-      return;
-    }
-    const body = (req.body || {}) as {
-      challengeId?: string;
-      code?: string;
-      rememberMe?: boolean;
-    };
-    const result = verifyMfaChallenge({
-      challengeId: String(body.challengeId || ''),
-      code: String(body.code || ''),
-    });
-    if ('error' in result) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-    setSessionCookie(req, res, result.token, body.rememberMe !== false);
-    res.json({ ...result, policy: getPublicPolicySummary() });
-  });
+      res.json({ ...result, policy: await getPublicPolicySummary() });
+    })
+  );
 
   // Unverified client-asserted SSO/ORCID logins are permanently disabled.
   app.post('/api/auth/sso', (_req, res) => {
+    if (isOrySsoConfigured()) {
+      res.status(400).json({
+        error:
+          'Direct SSO assertions are disabled. Use the Institutional SSO sign-in button to authenticate with Ory.',
+      });
+      return;
+    }
     res.status(503).json({
       error:
         'External Institutional SSO (SAML 2.0 / OIDC) is not configured yet. Sign in with your institutional email and password instead.',
@@ -458,7 +518,7 @@ async function startServer() {
         res.status(400).send(renderOAuthCallbackHtml(false, exchanged.error));
         return;
       }
-      const loginResult = completeVerifiedOrcidLogin({
+      const loginResult = await completeVerifiedOrcidLogin({
         orcidId: exchanged.orcidId,
         verifiedName: exchanged.verifiedName,
       });
@@ -482,46 +542,166 @@ async function startServer() {
     }
   };
 
-  app.get(ORCID_CALLBACK_PATH, handleOrcidCallback);
-  app.get(`${ORCID_CALLBACK_PATH}/`, handleOrcidCallback);
+  app.get(ORCID_CALLBACK_PATH, asyncHandler(handleOrcidCallback));
+  app.get(`${ORCID_CALLBACK_PATH}/`, asyncHandler(handleOrcidCallback));
 
-  app.post('/api/auth/forgot-password', async (req, res) => {
-    if (!enforceRateLimit(req, res, `forgot:${getClientIp(req)}`, 10, 900_000)) {
+  // Verified Ory Network OAuth 2.0 / OIDC Institutional SSO popup flow (PKCE S256).
+  app.get('/api/auth/ory/url', (req, res) => {
+    if (!enforceRateLimit(req, res, `ory_url:${getClientIp(req)}`, 30, 900_000)) {
       return;
     }
-    const { email } = (req.body || {}) as { email?: string };
-    if (!email || typeof email !== 'string' || !email.includes('@')) {
-      res.status(400).json({ error: 'Enter a valid email address.' });
+    if (!isOrySsoConfigured()) {
+      res.status(503).json({
+        error: 'Institutional SSO (Ory) is not configured on this server.',
+      });
       return;
     }
-    const result = await requestPasswordReset(email, resolveTrustedAppOrigin(req));
-    if ('error' in result) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-    res.json(result);
-  });
-
-  app.post('/api/auth/reset-password', (req, res) => {
-    if (!enforceRateLimit(req, res, `reset:${getClientIp(req)}`, 15, 900_000)) {
-      return;
-    }
-    const { token, newPassword } = (req.body || {}) as {
-      token?: string;
-      newPassword?: string;
-    };
-    const result = completePasswordReset({
-      token: String(token || ''),
-      newPassword: String(newPassword || ''),
+    const origin = resolveTrustedAppOrigin(req);
+    const redirectUri = `${origin}${ORY_CALLBACK_PATH}`;
+    const { state, nonce, codeChallenge } = createOryOAuthState(redirectUri);
+    const https = isHttpsRequest(req);
+    res.cookie(ORY_STATE_COOKIE_NAME, nonce, {
+      httpOnly: true,
+      secure: https,
+      sameSite: https ? 'none' : 'lax',
+      path: ORY_CALLBACK_PATH,
+      maxAge: 10 * 60 * 1000,
     });
-    if ('error' in result) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-    res.json(result);
+    const loginHint =
+      typeof req.query.login_hint === 'string' ? req.query.login_hint : undefined;
+    res.json({
+      url: buildOryAuthorizeUrl({ redirectUri, state, codeChallenge, loginHint }),
+    });
   });
 
-  app.post('/api/auth/orcid/verify', async (req, res) => {
+  const handleOryCallback = async (
+    req: express.Request,
+    res: express.Response
+  ) => {
+    const https = isHttpsRequest(req);
+    res.clearCookie(ORY_STATE_COOKIE_NAME, {
+      httpOnly: true,
+      secure: https,
+      sameSite: https ? 'none' : 'lax',
+      path: ORY_CALLBACK_PATH,
+    });
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+
+    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+    if (oauthError) {
+      res
+        .status(400)
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            'Institutional sign-in was cancelled or denied.'
+          )
+        );
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieNonce = cookies[ORY_STATE_COOKIE_NAME];
+
+    const stateCheck = consumeOryOAuthState(state, cookieNonce);
+    if (!code || !stateCheck.valid) {
+      res
+        .status(400)
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            'Institutional sign-in session could not be verified. Please try again.'
+          )
+        );
+      return;
+    }
+
+    try {
+      const exchanged = await exchangeOryCodeAndFetchProfile({
+        code,
+        redirectUri: stateCheck.redirectUri,
+        codeVerifier: stateCheck.codeVerifier,
+      });
+      if (!exchanged.ok) {
+        res.status(400).send(renderOAuthCallbackHtml(false, exchanged.error));
+        return;
+      }
+      const loginResult = await completeVerifiedOryLogin({
+        oryIdentityId: exchanged.sub,
+        email: exchanged.email,
+        emailVerified: exchanged.emailVerified,
+        fullName: exchanged.fullName,
+      });
+      if ('error' in loginResult) {
+        res
+          .status(loginResult.status >= 500 ? 500 : loginResult.status)
+          .send(renderOAuthCallbackHtml(false, loginResult.error));
+        return;
+      }
+      setSessionCookie(req, res, loginResult.token, true, { partitioned: false });
+      res.status(200).send(renderOAuthCallbackHtml(true));
+    } catch {
+      res
+        .status(500)
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            'An unexpected error occurred while completing institutional sign-in.'
+          )
+        );
+    }
+  };
+
+  app.get(ORY_CALLBACK_PATH, asyncHandler(handleOryCallback));
+  app.get(`${ORY_CALLBACK_PATH}/`, asyncHandler(handleOryCallback));
+
+  app.post(
+    '/api/auth/forgot-password',
+    asyncHandler(async (req, res) => {
+      if (!enforceRateLimit(req, res, `forgot:${getClientIp(req)}`, 10, 900_000)) {
+        return;
+      }
+      const { email } = (req.body || {}) as { email?: string };
+      if (!email || typeof email !== 'string' || !email.includes('@')) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+      const result = await requestPasswordReset(email, resolveTrustedAppOrigin(req));
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json(result);
+    })
+  );
+
+  app.post(
+    '/api/auth/reset-password',
+    asyncHandler(async (req, res) => {
+      if (!enforceRateLimit(req, res, `reset:${getClientIp(req)}`, 15, 900_000)) {
+        return;
+      }
+      const { token, newPassword } = (req.body || {}) as {
+        token?: string;
+        newPassword?: string;
+      };
+      const result = await completePasswordReset({
+        token: String(token || ''),
+        newPassword: String(newPassword || ''),
+      });
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json(result);
+    })
+  );
+
+  app.post(
+    '/api/auth/orcid/verify',
+    asyncHandler(async (req, res) => {
     if (!enforceRateLimit(req, res, `orcid_ver:${getClientIp(req)}`, 30, 900_000)) {
       return;
     }
@@ -561,42 +741,50 @@ async function startServer() {
         error: 'Unable to reach public ORCID registry at the moment.',
       });
     }
-  });
+    })
+  );
 
-  app.get('/api/auth/session', (req, res) => {
-    if (!hasTrustedCsrfOrigin(req)) {
-      res.status(403).json({
-        authenticated: false,
-        error: 'Untrusted cross-origin session check.',
+  app.get(
+    '/api/auth/session',
+    asyncHandler(async (req, res) => {
+      if (!hasTrustedCsrfOrigin(req)) {
+        res.status(403).json({
+          authenticated: false,
+          error: 'Untrusted cross-origin session check.',
+        });
+        return;
+      }
+      const resolved = await resolveSessionFromCookieOrHeader(req);
+      if (!resolved) {
+        clearSessionCookie(req, res);
+        res.status(401).json({
+          authenticated: false,
+          error: 'Browser is not recognized or session has expired.',
+        });
+        return;
+      }
+      res.json({
+        authenticated: true,
+        token: resolved.token,
+        user: resolved.user,
+        policy: await getPublicPolicySummary(),
       });
-      return;
-    }
-    const resolved = resolveSessionFromCookieOrHeader(req);
-    if (!resolved) {
-      clearSessionCookie(req, res);
-      res.status(401).json({
-        authenticated: false,
-        error: 'Browser is not recognized or session has expired.',
-      });
-      return;
-    }
-    res.json({
-      authenticated: true,
-      token: resolved.token,
-      user: resolved.user,
-      policy: getPublicPolicySummary(),
-    });
-  });
+    })
+  );
 
-  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json({ user: req.authUser, policy: getPublicPolicySummary() });
-  });
+  app.get(
+    '/api/auth/me',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      res.json({ user: req.authUser, policy: await getPublicPolicySummary() });
+    })
+  );
 
   app.patch(
     '/api/auth/profile',
     requireAuth,
-    (req: AuthenticatedRequest, res) => {
-      const body = req.body as {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const body = (req.body || {}) as {
         role?: ResearchRoleOption;
         interests?: ResearchInterestOption[];
         orcidId?: string;
@@ -606,7 +794,7 @@ async function startServer() {
         organisation?: string;
         country?: string;
       };
-      const updated = updateUserProfile(req.authUser!.id, (body || {}));
+      const updated = await updateUserProfile(req.authUser!.id, body);
       if (!updated) {
         res.status(404).json({ error: 'Profile not found.' });
         return;
@@ -615,31 +803,59 @@ async function startServer() {
         res.status(updated.status).json({ error: updated.error });
         return;
       }
-      res.json({ user: updated, policy: getPublicPolicySummary() });
-    }
+      res.json({ user: updated, policy: await getPublicPolicySummary() });
+    })
   );
 
-  app.post('/api/auth/logout', (req, res) => {
-    const authHeader = req.headers.authorization || '';
-    if (!authHeader.startsWith('Bearer ') && !hasTrustedCsrfOrigin(req)) {
-      res.status(403).json({ error: 'Untrusted cross-origin logout request.' });
-      return;
-    }
-    const resolved = resolveSessionFromCookieOrHeader(req);
-    if (resolved) {
-      revokeToken(resolved.jti);
-    }
-    clearSessionCookie(req, res);
-    res.json({ ok: true });
-  });
+  app.delete(
+    '/api/auth/account',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      if (
+        !enforceRateLimit(req, res, `del_acct:${req.authUser!.id}`, 10, 3600_000)
+      ) {
+        return;
+      }
+      const body = (req.body || {}) as { password?: unknown };
+      const result = await deleteOwnAccount({
+        userId: req.authUser!.id,
+        password: typeof body.password === 'string' ? body.password : undefined,
+      });
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      await revokeToken(req.authTokenJti);
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    })
+  );
+
+  app.post(
+    '/api/auth/logout',
+    asyncHandler(async (req, res) => {
+      const authHeader = req.headers.authorization || '';
+      if (!authHeader.startsWith('Bearer ') && !hasTrustedCsrfOrigin(req)) {
+        res.status(403).json({ error: 'Untrusted cross-origin logout request.' });
+        return;
+      }
+      const resolved = await resolveSessionFromCookieOrHeader(req);
+      if (resolved) {
+        await revokeToken(resolved.jti);
+      }
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    })
+  );
 
   app.get(
     '/api/admin/overview',
     requireAuth,
     requireAdmin,
-    (_req: AuthenticatedRequest, res) => {
+    asyncHandler(async (_req: AuthenticatedRequest, res) => {
+      const oryEndpoints = getOryEndpoints();
       res.json({
-        ...getAdminOverview(),
+        ...(await getAdminOverview()),
         configuration: {
           publicOrigin: getPublicAppOrigin(),
           stripeWebhookUrl: getStripeWebhookEndpointUrl(),
@@ -652,24 +868,27 @@ async function startServer() {
           orcidAuthorizeUrl: ORCID_AUTHORIZE_URL,
           orcidTokenUrl: ORCID_TOKEN_URL,
           orcidCallbackUrl: `${getPublicAppOrigin()}${ORCID_CALLBACK_PATH}`,
-          institutionalSsoConfigured: false,
-          databaseMode: 'local_sqlite',
+          institutionalSsoConfigured: isOrySsoConfigured(),
+          oryAuthorizeUrl: oryEndpoints?.authorizeUrl,
+          oryTokenUrl: oryEndpoints?.tokenUrl,
+          oryCallbackUrl: `${getPublicAppOrigin()}${ORY_CALLBACK_PATH}`,
+          databaseMode: getDatabaseMode(),
         },
       });
-    }
+    })
   );
 
   app.patch(
     '/api/admin/users/:id/access',
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res) => {
-      const { accessTier, role, mfaEnabled } = req.body as {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const { accessTier, role, mfaEnabled } = (req.body || {}) as {
         accessTier?: AuthAccessTier;
         role?: ResearchRoleOption;
         mfaEnabled?: boolean;
       };
-      const updated = adminUpdateUserAccess(req.params.id, {
+      const updated = await adminUpdateUserAccess(req.params.id, {
         accessTier,
         role,
         mfaEnabled,
@@ -679,36 +898,36 @@ async function startServer() {
         return;
       }
       res.json({ user: updated });
-    }
+    })
   );
 
   app.patch(
     '/api/admin/policy',
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       const body = (req.body || {}) as {
         requireInstitutionalMfa?: unknown;
         allowSelfRegistration?: unknown;
         enforceOrcidForPublish?: unknown;
         defaultDataResidency?: unknown;
       };
-      const policy = adminUpdatePolicy({
+      const policy = await adminUpdatePolicy({
         requireInstitutionalMfa: body.requireInstitutionalMfa,
         allowSelfRegistration: body.allowSelfRegistration,
         enforceOrcidForPublish: body.enforceOrcidForPublish,
         defaultDataResidency: body.defaultDataResidency,
       });
       res.json({ policy });
-    }
+    })
   );
 
   app.post(
     '/api/admin/directories',
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res) => {
-      const result = adminAddDirectory(
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const result = await adminAddDirectory(
         (req.body || {}) as {
           domain?: string;
           name?: string;
@@ -721,29 +940,29 @@ async function startServer() {
         return;
       }
       res.json(result);
-    }
+    })
   );
 
   app.delete(
     '/api/admin/directories/:domain',
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res) => {
-      const result = adminRemoveDirectory(req.params.domain);
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const result = await adminRemoveDirectory(req.params.domain);
       if ('error' in result) {
         res.status(result.status).json({ error: result.error });
         return;
       }
       res.json(result);
-    }
+    })
   );
 
   // --- Token Wallet & Stripe Checkout Billing Endpoints ($3 per 1M tokens) ---
   app.get(
     '/api/tokens/wallet',
     requireAuth,
-    (req: AuthenticatedRequest, res) => {
-      const wallet = getUserTokenWallet(req.authUser!.id);
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const wallet = await getUserTokenWallet(req.authUser!.id);
       if (!wallet) {
         res.status(404).json({ error: 'Token wallet not found.' });
         return;
@@ -761,13 +980,13 @@ async function startServer() {
           mode: getStripeMode(),
         },
       });
-    }
+    })
   );
 
   app.post(
     '/api/tokens/checkout-session',
     requireAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       if (
         !enforceRateLimit(req, res, `checkout:${getClientIp(req)}`, 30, 900_000)
       ) {
@@ -849,7 +1068,7 @@ async function startServer() {
           return;
         }
 
-        recordPendingStripeCheckoutOrder({
+        await recordPendingStripeCheckoutOrder({
           stripeSessionId: session.id,
           userId: user.id,
           millions: validated.millions,
@@ -873,13 +1092,13 @@ async function startServer() {
         const formatted = formatStripeError(err);
         res.status(formatted.status).json({ error: formatted.message });
       }
-    }
+    })
   );
 
   app.post(
     '/api/tokens/checkout-session/verify',
     requireAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       if (
         !enforceRateLimit(
           req,
@@ -905,7 +1124,7 @@ async function startServer() {
       const sessionId = rawSessionId.trim();
       const user = req.authUser!;
 
-      const order = getStripeCheckoutOrder(sessionId);
+      const order = await getStripeCheckoutOrder(sessionId);
       if (!order || order.userId !== user.id) {
         res.status(404).json({ error: 'Checkout session not found.' });
         return;
@@ -916,7 +1135,7 @@ async function startServer() {
           status: 'fulfilled',
           alreadyFulfilled: true,
           tokenBalance: user.tokenBalance,
-          transaction: getTokenTransactionById(
+          transaction: await getTokenTransactionById(
             stripeTransactionIdForSession(sessionId)
           ),
         });
@@ -954,7 +1173,7 @@ async function startServer() {
               ? session.payment_intent
               : session.payment_intent?.id ?? null;
 
-          const fulfilled = fulfillVerifiedStripePayment({
+          const fulfilled = await fulfillVerifiedStripePayment({
             stripeSessionId: session.id,
             userId: user.id,
             paymentIntentId,
@@ -978,7 +1197,7 @@ async function startServer() {
         }
 
         if (session.status === 'expired') {
-          expireOrFailStripeOrder(session.id, 'expired');
+          await expireOrFailStripeOrder(session.id, 'expired');
           res.json({ status: 'expired' });
           return;
         }
@@ -993,111 +1212,148 @@ async function startServer() {
         const formatted = formatStripeError(err);
         res.status(formatted.status).json({ error: formatted.message });
       }
-    }
+    })
   );
 
   // --- Persistent User-Scoped Workspace Endpoints ---
-  app.get('/api/workspace', requireAuth, (req: AuthenticatedRequest, res) => {
-    const userId = req.authUser!.id;
-    res.json({
-      dossiers: listUserDossiers(userId),
-      documents: listUserDocuments(userId),
-      datasets: listUserDatasets(userId),
-    });
-  });
+  app.get(
+    '/api/workspace',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const userId = req.authUser!.id;
+      const [dossiers, documents, datasets] = await Promise.all([
+        listUserDossiers(userId),
+        listUserDocuments(userId),
+        listUserDatasets(userId),
+      ]);
+      res.json({ dossiers, documents, datasets });
+    })
+  );
 
   app.post(
     '/api/workspace/dossiers',
     requireAuth,
-    (req: AuthenticatedRequest, res) => {
-      const { dossier } = req.body as { dossier?: ResearchDossier };
-      if (!dossier || !dossier.id || !dossier.question) {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const { dossier } = (req.body || {}) as { dossier?: ResearchDossier };
+      if (
+        !dossier ||
+        typeof dossier.id !== 'string' ||
+        !dossier.id.trim() ||
+        typeof dossier.question !== 'string' ||
+        !dossier.question.trim()
+      ) {
         res.status(400).json({ error: 'Valid dossier payload is required.' });
         return;
       }
-      upsertUserDossier(req.authUser!.id, dossier);
+      const saved = await upsertUserDossier(req.authUser!.id, dossier);
+      if (!saved) {
+        res
+          .status(409)
+          .json({ error: 'Resource ID belongs to another workspace.' });
+        return;
+      }
       res.json({ dossier });
-    }
+    })
   );
 
   app.delete(
     '/api/workspace/dossiers/:id',
     requireAuth,
-    (req: AuthenticatedRequest, res) => {
-      const deleted = deleteUserDossier(req.authUser!.id, req.params.id);
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const deleted = await deleteUserDossier(req.authUser!.id, req.params.id);
       if (!deleted) {
         res.status(404).json({ error: 'Dossier not found.' });
         return;
       }
       res.json({ ok: true });
-    }
+    })
   );
 
   app.post(
     '/api/workspace/documents',
     requireAuth,
-    (req: AuthenticatedRequest, res) => {
-      const { document } = req.body as { document?: LibraryDocument };
-      if (!document || !document.id || !document.title) {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const { document } = (req.body || {}) as { document?: LibraryDocument };
+      if (
+        !document ||
+        typeof document.id !== 'string' ||
+        !document.id.trim() ||
+        typeof document.title !== 'string' ||
+        !document.title.trim()
+      ) {
         res.status(400).json({ error: 'Valid document payload is required.' });
         return;
       }
-      upsertUserDocument(req.authUser!.id, document);
+      const saved = await upsertUserDocument(req.authUser!.id, document);
+      if (!saved) {
+        res
+          .status(409)
+          .json({ error: 'Resource ID belongs to another workspace.' });
+        return;
+      }
       res.json({ document });
-    }
+    })
   );
 
   app.delete(
     '/api/workspace/documents/:id',
     requireAuth,
-    (req: AuthenticatedRequest, res) => {
-      const deleted = deleteUserDocument(req.authUser!.id, req.params.id);
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const deleted = await deleteUserDocument(req.authUser!.id, req.params.id);
       if (!deleted) {
         res.status(404).json({ error: 'Document not found.' });
         return;
       }
       res.json({ ok: true });
-    }
+    })
   );
 
   app.post(
     '/api/workspace/datasets',
     requireAuth,
-    (req: AuthenticatedRequest, res) => {
-      const { dataset } = req.body as { dataset?: DatasetRecord };
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const { dataset } = (req.body || {}) as { dataset?: DatasetRecord };
       if (
         !dataset ||
-        !dataset.id ||
-        !dataset.name ||
+        typeof dataset.id !== 'string' ||
+        !dataset.id.trim() ||
+        typeof dataset.name !== 'string' ||
+        !dataset.name.trim() ||
         !Array.isArray(dataset.columns) ||
         !Array.isArray(dataset.rows)
       ) {
         res.status(400).json({ error: 'Valid dataset payload is required.' });
         return;
       }
-      upsertUserDataset(req.authUser!.id, dataset);
+      const saved = await upsertUserDataset(req.authUser!.id, dataset);
+      if (!saved) {
+        res
+          .status(409)
+          .json({ error: 'Resource ID belongs to another workspace.' });
+        return;
+      }
       res.json({ dataset });
-    }
+    })
   );
 
   app.delete(
     '/api/workspace/datasets/:id',
     requireAuth,
-    (req: AuthenticatedRequest, res) => {
-      const deleted = deleteUserDataset(req.authUser!.id, req.params.id);
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const deleted = await deleteUserDataset(req.authUser!.id, req.params.id);
       if (!deleted) {
         res.status(404).json({ error: 'Dataset not found.' });
         return;
       }
       res.json({ ok: true });
-    }
+    })
   );
 
   // Federated & Multilingual Discovery
   app.post(
     '/api/discover',
     requireAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       try {
       const {
         query,
@@ -1143,13 +1399,14 @@ async function startServer() {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
-  });
+    })
+  );
 
   // Standalone Candidate Research Gap Discovery
   app.post(
     '/api/gaps/discover',
     requireAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       try {
         const { query, africaFirst = true } = req.body as {
           query?: string;
@@ -1180,14 +1437,14 @@ async function startServer() {
         const formatted = formatGeminiError(err);
         res.status(formatted.status).json({ error: formatted.message });
       }
-    }
+    })
   );
 
   // African Intelligence Observatory (54 Countries Live World Bank + OpenAlex)
   app.post(
     '/api/observatory/country',
     requireAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       try {
         const { iso3, includeBrief = false } = req.body as {
           iso3?: string;
@@ -1206,14 +1463,14 @@ async function startServer() {
         const formatted = formatGeminiError(err);
         res.status(formatted.status).json({ error: formatted.message });
       }
-    }
+    })
   );
 
   // African Intelligence Observatory Multi-Country Comparison
   app.post(
     '/api/observatory/compare',
     requireAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       try {
         const { iso3List } = req.body as { iso3List?: string[] };
         const selected = (iso3List || [])
@@ -1238,14 +1495,14 @@ async function startServer() {
         const formatted = formatGeminiError(err);
         res.status(formatted.status).json({ error: formatted.message });
       }
-    }
+    })
   );
 
   // Document Ingestion & RAG Chunking
   app.post(
     '/api/library/ingest',
     requireAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       try {
       const {
         title,
@@ -1311,19 +1568,26 @@ async function startServer() {
         rawText: extractedText,
       };
 
-      upsertUserDocument(req.authUser!.id, doc);
+      const saved = await upsertUserDocument(req.authUser!.id, doc);
+      if (!saved) {
+        res
+          .status(409)
+          .json({ error: 'Resource ID belongs to another workspace.' });
+        return;
+      }
       res.json({ document: doc });
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
-  });
+    })
+  );
 
   // Autonomous Research Council Stream
   app.post(
     '/api/research/stream',
     requireAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       const userId = req.authUser!.id;
       const {
         id,
@@ -1366,7 +1630,7 @@ async function startServer() {
       const effectiveLibraryDocs =
         Array.isArray(libraryDocuments) && libraryDocuments.length > 0
           ? libraryDocuments
-          : listUserDocuments(userId);
+          : await listUserDocuments(userId);
 
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
@@ -1376,6 +1640,14 @@ async function startServer() {
       const sendEvent = (payload: unknown) => {
         res.write(`data: ${JSON.stringify(payload)}\n\n`);
       };
+
+      const captured: {
+        event: {
+          type: 'complete';
+          dossier: ResearchDossier;
+          [key: string]: unknown;
+        } | null;
+      } = { event: null };
 
       try {
         await runAutonomousResearchPipeline(
@@ -1389,41 +1661,55 @@ async function startServer() {
           },
           (event) => {
             if (event.type === 'complete' && event.dossier) {
-              const charge = chargeCompletedResearchTokens({
-                userId,
-                accessTier: req.authUser!.accessTier,
-                methodology,
-                africaFirst,
-                multilingual,
-                dossier: event.dossier,
-              });
-              event.dossier.tokenCost = charge.tokenCost;
-              event.dossier.tokenLevelLabel = charge.levelLabel;
-              upsertUserDossier(userId, event.dossier);
-              sendEvent({
-                ...event,
-                tokenCost: charge.tokenCost,
-                tokenBalance: charge.tokenBalance,
-              });
+              captured.event = event as unknown as {
+                type: 'complete';
+                dossier: ResearchDossier;
+                [key: string]: unknown;
+              };
               return;
             }
             sendEvent(event);
           }
         );
+
+        if (captured.event) {
+          const dossier = captured.event.dossier;
+          const charge = await chargeCompletedResearchTokens({
+            userId,
+            accessTier: req.authUser!.accessTier,
+            methodology,
+            africaFirst,
+            multilingual,
+            dossier,
+          });
+          dossier.tokenCost = charge.tokenCost;
+          dossier.tokenLevelLabel = charge.levelLabel;
+          const saved = await upsertUserDossier(userId, dossier);
+          if (!saved) {
+            dossier.id = `res_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+            await upsertUserDossier(userId, dossier);
+          }
+          sendEvent({
+            ...captured.event,
+            dossier,
+            tokenCost: charge.tokenCost,
+            tokenBalance: charge.tokenBalance,
+          });
+        }
       } catch (err) {
         const formatted = formatGeminiError(err);
         sendEvent({ type: 'error', message: formatted.message });
       } finally {
         res.end();
       }
-    }
+    })
   );
 
   // Computational Data Lab Interpretation
   app.post(
     '/api/datalab/analyze',
     requireAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
       try {
         const { datasetName, summaryStats, question } = req.body as {
           datasetName?: string;
@@ -1453,6 +1739,45 @@ Provide:
         const formatted = formatGeminiError(err);
         res.status(formatted.status).json({ error: formatted.message });
       }
+    })
+  );
+
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const status =
+        typeof err === 'object' &&
+        err !== null &&
+        'status' in err &&
+        typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : 0;
+      if (status === 400) {
+        res.status(400).json({ error: 'Invalid JSON request body.' });
+        return;
+      }
+      if (status === 413) {
+        res.status(413).json({ error: 'Request payload is too large.' });
+        return;
+      }
+      const errName = err instanceof Error ? err.name : 'UnknownError';
+      const errCode =
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'none';
+      console.error(`API request error (${errName}, code=${errCode})`);
+      res.status(500).json({ error: 'An unexpected server error occurred.' });
     }
   );
 

@@ -338,6 +338,7 @@ export interface UserProfile {
   onboardingCompleted: boolean;
   ssoProvider?:
     | 'credentials'
+    | 'ory'
     | 'google'
     | 'microsoft'
     | 'institutional_sso'

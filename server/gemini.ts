@@ -50,6 +50,12 @@ export function formatGeminiError(err: unknown): {
   status: number;
   message: string;
 } {
+  if (err instanceof Error && err.name === 'DatabaseError') {
+    return {
+      status: 500,
+      message: 'Unable to save workspace data right now. Please try again.',
+    };
+  }
   const raw = err instanceof Error ? err.message : String(err);
   if (raw.includes('API_KEY_INVALID') || raw.includes('400')) {
     return {

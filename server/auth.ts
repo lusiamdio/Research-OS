@@ -8,23 +8,27 @@ import type {
   UserProfile,
 } from '../src/types/research.ts';
 import {
-  db,
   deleteAuthChallenge,
   deleteInstitutionDirectory,
+  deleteUserById,
   getAdminPolicy,
   getAuthChallenge,
   getUserByEmail,
   getUserById,
+  getUserByOryIdentityId,
   getUserByVerifiedOrcid,
   incrementAuthChallengeAttempts,
   insertTokenTransactionRow,
   insertUser,
   isTokenRevokedInDb,
+  isUniqueConstraintError,
   listAllUserProfiles,
   listInstitutionDirectories,
+  releaseInitialAdminPolicyClaim,
   revokeTokenInDb,
   saveAdminPolicy,
   saveAuthChallenge,
+  tryClaimInitialAdminPolicy,
   updateUserRecord,
   upsertInstitutionDirectory,
   type AdminPolicySettings,
@@ -36,6 +40,7 @@ import {
   sendPasswordResetEmail,
 } from './email.ts';
 import { isOrcidOauthConfigured } from './oauth.ts';
+import { getOrySdkOrigin, isOrySsoConfigured } from './ory.ts';
 import { WELCOME_FREE_TOKENS } from './tokens.ts';
 
 const CONFIGURED_SESSION_SECRET = (process.env.SESSION_SECRET || '').trim();
@@ -154,11 +159,11 @@ export function hasTrustedCsrfOrigin(req: Request): boolean {
   }
 }
 
-export function resolveSessionFromCookieOrHeader(req: Request): {
+export async function resolveSessionFromCookieOrHeader(req: Request): Promise<{
   token: string;
   user: UserProfile;
   jti: string;
-} | null {
+} | null> {
   const authHeader = req.headers.authorization || '';
   let token = authHeader.startsWith('Bearer ')
     ? authHeader.slice(7).trim()
@@ -168,9 +173,9 @@ export function resolveSessionFromCookieOrHeader(req: Request): {
     token = cookies[SESSION_COOKIE_NAME] || '';
   }
   if (!token) return null;
-  const payload = verifySessionToken(token);
+  const payload = await verifySessionToken(token);
   if (!payload) return null;
-  const stored = getUserById(payload.sub);
+  const stored = await getUserById(payload.sub);
   if (!stored) return null;
   return { token, user: stored.profile, jti: payload.jti };
 }
@@ -215,6 +220,7 @@ function verifyPassword(
   salt: string,
   expectedHash: string
 ): boolean {
+  if (!password || !salt || !expectedHash) return false;
   const derived = crypto.scryptSync(password, salt, 64);
   const expectedBuf = Buffer.from(expectedHash, 'hex');
   if (derived.length !== expectedBuf.length) return false;
@@ -235,12 +241,12 @@ function signToken(payload: {
   return `${encoded}.${sig}`;
 }
 
-export function verifySessionToken(token: string): {
+export async function verifySessionToken(token: string): Promise<{
   sub: string;
   tier: AuthAccessTier;
   jti: string;
   exp: number;
-} | null {
+} | null> {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encoded, sig] = parts;
@@ -254,8 +260,14 @@ export function verifySessionToken(token: string): {
   if (sigBuf.length !== expBuf.length) return null;
   if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
 
+  let parsed: {
+    sub: string;
+    tier: AuthAccessTier;
+    jti: string;
+    exp: number;
+  };
   try {
-    const parsed = JSON.parse(
+    parsed = JSON.parse(
       Buffer.from(encoded, 'base64url').toString('utf8')
     ) as {
       sub: string;
@@ -263,13 +275,13 @@ export function verifySessionToken(token: string): {
       jti: string;
       exp: number;
     };
-    if (!parsed.sub || !parsed.jti || !parsed.exp) return null;
-    if (Date.now() > parsed.exp) return null;
-    if (isTokenRevokedInDb(parsed.jti)) return null;
-    return parsed;
   } catch {
     return null;
   }
+  if (!parsed.sub || !parsed.jti || !parsed.exp) return null;
+  if (Date.now() > parsed.exp) return null;
+  if (await isTokenRevokedInDb(parsed.jti)) return null;
+  return parsed;
 }
 
 export function issueSessionForUser(profile: UserProfile): {
@@ -291,29 +303,34 @@ export interface AuthenticatedRequest extends Request {
   authTokenJti?: string;
 }
 
-export function requireAuth(
+export async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
-): void {
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required.' });
+): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization || '';
+    if (!authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const token = authHeader.slice(7).trim();
+    const payload = await verifySessionToken(token);
+    if (!payload) {
+      res.status(401).json({ error: 'Invalid or expired session token.' });
+      return;
+    }
+    const stored = await getUserById(payload.sub);
+    if (!stored) {
+      res.status(401).json({ error: 'Account session no longer exists.' });
+      return;
+    }
+    req.authUser = stored.profile;
+    req.authTokenJti = payload.jti;
+  } catch (err) {
+    next(err);
     return;
   }
-  const token = authHeader.slice(7).trim();
-  const payload = verifySessionToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Invalid or expired session token.' });
-    return;
-  }
-  const stored = getUserById(payload.sub);
-  if (!stored) {
-    res.status(401).json({ error: 'Account session no longer exists.' });
-    return;
-  }
-  req.authUser = stored.profile;
-  req.authTokenJti = payload.jti;
   next();
 }
 
@@ -336,8 +353,8 @@ export function isEnvAdminConfigured(): boolean {
   return code.length >= 6;
 }
 
-export function getPublicPolicySummary() {
-  const policy = getAdminPolicy();
+export async function getPublicPolicySummary() {
+  const policy = await getAdminPolicy();
   return {
     requireInstitutionalMfa: policy.requireInstitutionalMfa,
     allowSelfRegistration: policy.allowSelfRegistration,
@@ -346,8 +363,12 @@ export function getPublicPolicySummary() {
   };
 }
 
-export function getAuthGatewayStatus() {
-  const policy = getAdminPolicy();
+export async function getAuthGatewayStatus() {
+  const [policy, institutionDirectories] = await Promise.all([
+    getAdminPolicy(),
+    listInstitutionDirectories(),
+  ]);
+  const oryConfigured = isOrySsoConfigured();
   return {
     adminConfigured: isEnvAdminConfigured(),
     adminClaimed: policy.adminClaimed,
@@ -356,18 +377,21 @@ export function getAuthGatewayStatus() {
     enforceOrcidForPublish: policy.enforceOrcidForPublish,
     emailConfigured: isEmailConfigured(),
     orcidOauthConfigured: isOrcidOauthConfigured(),
-    institutionalSsoConfigured: false,
-    institutionDirectories: listInstitutionDirectories(),
+    institutionalSsoConfigured: oryConfigured,
+    oryAuthorizeOrigin: oryConfigured ? getOrySdkOrigin() : null,
+    institutionDirectories,
   };
 }
 
-export function claimInitialAdminAccount(input: {
+export async function claimInitialAdminAccount(input: {
   fullName: string;
   email: string;
   password: string;
   organisation: string;
   country?: string;
-}): { token: string; user: UserProfile } | { error: string; status: number } {
+}): Promise<
+  { token: string; user: UserProfile } | { error: string; status: number }
+> {
   const email = input.email.trim().toLowerCase();
   if (!EMAIL_REGEX.test(email) || input.fullName.trim().length < 2) {
     return { error: 'Valid full name and work email are required.', status: 400 };
@@ -379,19 +403,24 @@ export function claimInitialAdminAccount(input: {
     };
   }
 
-  db.exec('BEGIN IMMEDIATE');
-  let committed = false;
+  if (isEnvAdminConfigured()) {
+    return {
+      error: 'Administrator access has already been configured.',
+      status: 409,
+    };
+  }
+
+  const claimed = await tryClaimInitialAdminPolicy(email);
+  if (!claimed) {
+    return {
+      error: 'Administrator access has already been configured.',
+      status: 409,
+    };
+  }
+
   try {
-    const policy = getAdminPolicy();
-    if (isEnvAdminConfigured() || policy.adminClaimed) {
-      db.exec('ROLLBACK');
-      return {
-        error: 'Administrator access has already been configured.',
-        status: 409,
-      };
-    }
-    if (getUserByEmail(email)) {
-      db.exec('ROLLBACK');
+    if (await getUserByEmail(email)) {
+      await releaseInitialAdminPolicyClaim(email);
       return { error: 'An account with this email already exists.', status: 409 };
     }
 
@@ -415,32 +444,31 @@ export function claimInitialAdminAccount(input: {
       lastLoginAt: now,
     };
 
-    insertUser({
-      profile,
-      passwordSalt: salt,
-      passwordHash: hash,
-    });
-    saveAdminPolicy({
-      adminClaimed: true,
-      claimedAdminEmail: email,
-    });
+    try {
+      await insertUser({
+        profile,
+        passwordSalt: salt,
+        passwordHash: hash,
+      });
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        await releaseInitialAdminPolicyClaim(email).catch(() => {});
+        return {
+          error: 'An account with this email already exists.',
+          status: 409,
+        };
+      }
+      throw err;
+    }
 
-    db.exec('COMMIT');
-    committed = true;
     return issueSessionForUser(profile);
   } catch (err) {
-    if (!committed) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
-      }
-    }
+    await releaseInitialAdminPolicyClaim(email).catch(() => {});
     throw err;
   }
 }
 
-export function registerResearcherAccount(input: {
+export async function registerResearcherAccount(input: {
   fullName: string;
   email: string;
   password: string;
@@ -450,8 +478,10 @@ export function registerResearcherAccount(input: {
   orcidId?: string;
   orcidVerifiedName?: string;
   accessTier?: AuthAccessTier;
-}): { token: string; user: UserProfile } | { error: string; status: number } {
-  const policy = getAdminPolicy();
+}): Promise<
+  { token: string; user: UserProfile } | { error: string; status: number }
+> {
+  const policy = await getAdminPolicy();
   if (!policy.allowSelfRegistration) {
     return {
       error:
@@ -490,7 +520,7 @@ export function registerResearcherAccount(input: {
 
   // Institutional tier is granted strictly from accredited directory domains or by an administrator.
   const domain = email.split('@')[1] || '';
-  const directories = listInstitutionDirectories();
+  const directories = await listInstitutionDirectories();
   const matchedDirectory = directories.find(
     (d) => d.domain.toLowerCase() === domain
   );
@@ -501,48 +531,56 @@ export function registerResearcherAccount(input: {
   const { salt, hash } = hashPassword(input.password);
   const now = new Date().toISOString();
 
-  db.exec('BEGIN IMMEDIATE');
-  let committed = false;
+  if (await getUserByEmail(email)) {
+    return {
+      error: 'An account with this email already exists. Please sign in.',
+      status: 409,
+    };
+  }
+
+  const profile: UserProfile = {
+    id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+    fullName: input.fullName.trim(),
+    email,
+    country: input.country.trim() || matchedDirectory?.country || 'South Africa',
+    organisation:
+      input.organisation.trim() ||
+      matchedDirectory?.name ||
+      'Independent Research',
+    role: safeRole,
+    accessTier: safeTier,
+    interests: [],
+    orcidId: cleanedOrcid || undefined,
+    orcidVerifiedName: cleanedOrcid
+      ? input.orcidVerifiedName?.trim() || undefined
+      : undefined,
+    mfaEnabled: false,
+    onboardingCompleted: false,
+    ssoProvider: 'credentials',
+    tokenBalance: WELCOME_FREE_TOKENS,
+    welcomeBonusGranted: true,
+    createdAt: now,
+    lastLoginAt: now,
+  };
+
   try {
-    if (getUserByEmail(email)) {
-      db.exec('ROLLBACK');
+    await insertUser({
+      profile,
+      passwordSalt: salt,
+      passwordHash: hash,
+    });
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
       return {
         error: 'An account with this email already exists. Please sign in.',
         status: 409,
       };
     }
+    throw err;
+  }
 
-    const profile: UserProfile = {
-      id: `usr_${crypto.randomBytes(8).toString('hex')}`,
-      fullName: input.fullName.trim(),
-      email,
-      country: input.country.trim() || matchedDirectory?.country || 'South Africa',
-      organisation:
-        input.organisation.trim() ||
-        matchedDirectory?.name ||
-        'Independent Research',
-      role: safeRole,
-      accessTier: safeTier,
-      interests: [],
-      orcidId: cleanedOrcid || undefined,
-      orcidVerifiedName: cleanedOrcid
-        ? input.orcidVerifiedName?.trim() || undefined
-        : undefined,
-      mfaEnabled: false,
-      onboardingCompleted: false,
-      ssoProvider: 'credentials',
-      tokenBalance: WELCOME_FREE_TOKENS,
-      welcomeBonusGranted: true,
-      createdAt: now,
-      lastLoginAt: now,
-    };
-
-    insertUser({
-      profile,
-      passwordSalt: salt,
-      passwordHash: hash,
-    });
-    insertTokenTransactionRow({
+  try {
+    await insertTokenTransactionRow({
       id: `tok_welcome_${profile.id}`,
       userId: profile.id,
       kind: 'welcome_grant',
@@ -553,20 +591,12 @@ export function registerResearcherAccount(input: {
       description: 'First-time sign-up welcome grant (100,000 free tokens)',
       createdAt: now,
     });
-
-    db.exec('COMMIT');
-    committed = true;
-    return issueSessionForUser(profile);
   } catch (err) {
-    if (!committed) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
-      }
-    }
+    await deleteUserById(profile.id).catch(() => {});
     throw err;
   }
+
+  return issueSessionForUser(profile);
 }
 
 export async function loginWithCredentials(input: {
@@ -584,7 +614,7 @@ export async function loginWithCredentials(input: {
     return { error: 'Email and password are required.', status: 400 };
   }
 
-  const policy = getAdminPolicy();
+  const policy = await getAdminPolicy();
 
   // Handle env-configured ADMIN_PASSCODE login when requested in Administrator mode
   if (input.accessTier === 'administrator' && isEnvAdminConfigured()) {
@@ -595,7 +625,10 @@ export async function loginWithCredentials(input: {
       providedBuf.length === expectedBuf.length &&
       crypto.timingSafeEqual(providedBuf, expectedBuf)
     ) {
-      const existing = getUserByEmail(email);
+      if (!EMAIL_REGEX.test(email)) {
+        return { error: 'Enter a valid administrator email address.', status: 400 };
+      }
+      const existing = await getUserByEmail(email);
       if (
         policy.claimedAdminEmail &&
         policy.claimedAdminEmail !== email &&
@@ -606,50 +639,87 @@ export async function loginWithCredentials(input: {
           status: 403,
         };
       }
-      let profile: UserProfile;
-      if (existing) {
-        existing.profile.accessTier = 'administrator';
-        existing.profile.role = 'Institutional administrator';
-        existing.profile.lastLoginAt = new Date().toISOString();
-        updateUserRecord(existing);
-        profile = existing.profile;
-      } else {
-        const { salt, hash } = hashPassword(input.password);
-        const now = new Date().toISOString();
-        profile = {
-          id: `usr_${crypto.randomBytes(8).toString('hex')}`,
-          fullName: 'Institutional Administrator',
-          email,
-          country: 'Global',
-          organisation: 'SILACIA Governance',
-          role: 'Institutional administrator',
-          accessTier: 'administrator',
-          interests: ['Artificial Intelligence', 'Public Policy', 'Governance'],
-          mfaEnabled: false,
-          onboardingCompleted: true,
-          ssoProvider: 'credentials',
-          tokenBalance: 0,
-          welcomeBonusGranted: false,
-          createdAt: now,
-          lastLoginAt: now,
-        };
-        insertUser({
-          profile,
-          passwordSalt: salt,
-          passwordHash: hash,
-        });
-      }
+      let claimedByThisRequest = false;
       if (!policy.claimedAdminEmail) {
-        saveAdminPolicy({
-          adminClaimed: true,
-          claimedAdminEmail: email,
-        });
+        claimedByThisRequest = await tryClaimInitialAdminPolicy(email);
+        if (
+          !claimedByThisRequest &&
+          existing?.profile.accessTier !== 'administrator'
+        ) {
+          const latestPolicy = await getAdminPolicy();
+          if (
+            latestPolicy.claimedAdminEmail &&
+            latestPolicy.claimedAdminEmail !== email
+          ) {
+            return {
+              error: 'This account does not hold administrator privileges.',
+              status: 403,
+            };
+          }
+        }
       }
-      return { ...issueSessionForUser(profile), mfaRequired: false };
+      try {
+        let profile: UserProfile;
+        if (existing) {
+          existing.profile.accessTier = 'administrator';
+          existing.profile.role = 'Institutional administrator';
+          existing.profile.lastLoginAt = new Date().toISOString();
+          await updateUserRecord(existing);
+          profile = existing.profile;
+        } else {
+          const { salt, hash } = hashPassword(input.password);
+          const now = new Date().toISOString();
+          profile = {
+            id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+            fullName: 'Institutional Administrator',
+            email,
+            country: 'Global',
+            organisation: 'SILACIA Governance',
+            role: 'Institutional administrator',
+            accessTier: 'administrator',
+            interests: ['Artificial Intelligence', 'Public Policy', 'Governance'],
+            mfaEnabled: false,
+            onboardingCompleted: true,
+            ssoProvider: 'credentials',
+            tokenBalance: 0,
+            welcomeBonusGranted: false,
+            createdAt: now,
+            lastLoginAt: now,
+          };
+          try {
+            await insertUser({
+              profile,
+              passwordSalt: salt,
+              passwordHash: hash,
+            });
+          } catch (err) {
+            if (isUniqueConstraintError(err)) {
+              const raced = await getUserByEmail(email);
+              if (raced) {
+                raced.profile.accessTier = 'administrator';
+                raced.profile.role = 'Institutional administrator';
+                raced.profile.lastLoginAt = now;
+                await updateUserRecord(raced);
+                profile = raced.profile;
+              } else {
+                throw err;
+              }
+            } else {
+              throw err;
+            }
+          }
+        }
+        return { ...issueSessionForUser(profile), mfaRequired: false };
+      } catch (err) {
+        if (claimedByThisRequest) {
+          await releaseInitialAdminPolicyClaim(email).catch(() => {});
+        }
+        throw err;
+      }
     }
   }
 
-  const stored = getUserByEmail(email);
+  const stored = await getUserByEmail(email);
   if (
     !stored ||
     !verifyPassword(input.password, stored.passwordSalt, stored.passwordHash)
@@ -668,7 +738,7 @@ export async function loginWithCredentials(input: {
     };
   }
 
-  const directories = listInstitutionDirectories();
+  const directories = await listInstitutionDirectories();
   const emailDomain = email.split('@')[1] || '';
   const matchedDirectory = directories.find(
     (d) => d.domain.toLowerCase() === emailDomain
@@ -696,7 +766,7 @@ export async function loginWithCredentials(input: {
   }
 
   stored.profile.lastLoginAt = new Date().toISOString();
-  updateUserRecord(stored);
+  await updateUserRecord(stored);
 
   const requiresMfa =
     stored.profile.mfaEnabled ||
@@ -720,7 +790,7 @@ export async function loginWithCredentials(input: {
     }
     const challengeId = `mfa_${crypto.randomBytes(16).toString('hex')}`;
     const code = String(crypto.randomInt(100000, 1000000));
-    saveAuthChallenge({
+    await saveAuthChallenge({
       id: challengeId,
       kind: 'mfa',
       userIdOrEmail: stored.profile.id,
@@ -734,7 +804,7 @@ export async function loginWithCredentials(input: {
       code,
     });
     if (!sent.ok) {
-      deleteAuthChallenge(challengeId);
+      await deleteAuthChallenge(challengeId);
       return { error: sent.error, status: 502 };
     }
     return {
@@ -747,34 +817,36 @@ export async function loginWithCredentials(input: {
   return { ...issueSessionForUser(stored.profile), mfaRequired: false };
 }
 
-export function verifyMfaChallenge(input: {
+export async function verifyMfaChallenge(input: {
   challengeId: string;
   code: string;
-}): { token: string; user: UserProfile } | { error: string; status: number } {
+}): Promise<
+  { token: string; user: UserProfile } | { error: string; status: number }
+> {
   const challengeId = input.challengeId.trim();
   const code = input.code.trim();
   if (!challengeId || !/^\d{6}$/.test(code)) {
     return { error: 'Enter a valid 6-digit verification code.', status: 400 };
   }
-  const challenge = getAuthChallenge(challengeId, 'mfa');
+  const challenge = await getAuthChallenge(challengeId, 'mfa');
   if (!challenge || Date.now() > challenge.expiresAt) {
-    if (challenge) deleteAuthChallenge(challenge.id);
+    if (challenge) await deleteAuthChallenge(challenge.id);
     return {
       error: 'Verification challenge expired. Please sign in again.',
       status: 401,
     };
   }
   if ((challenge.attempts ?? 0) >= MAX_MFA_ATTEMPTS) {
-    deleteAuthChallenge(challenge.id);
+    await deleteAuthChallenge(challenge.id);
     return {
       error: 'Too many failed verification attempts. Please sign in again.',
       status: 401,
     };
   }
   if (!timingSafeStringEqual(sha256Hex(code), challenge.secretCode)) {
-    const attempts = incrementAuthChallengeAttempts(challenge.id);
+    const attempts = await incrementAuthChallengeAttempts(challenge.id);
     if (attempts >= MAX_MFA_ATTEMPTS) {
-      deleteAuthChallenge(challenge.id);
+      await deleteAuthChallenge(challenge.id);
       return {
         error: 'Too many failed verification attempts. Please sign in again.',
         status: 401,
@@ -782,8 +854,8 @@ export function verifyMfaChallenge(input: {
     }
     return { error: 'Invalid 6-digit verification code.', status: 401 };
   }
-  deleteAuthChallenge(challenge.id);
-  const stored = getUserById(challenge.userIdOrEmail);
+  await deleteAuthChallenge(challenge.id);
+  const stored = await getUserById(challenge.userIdOrEmail);
   if (!stored) {
     return { error: 'Account not found.', status: 404 };
   }
@@ -791,10 +863,12 @@ export function verifyMfaChallenge(input: {
 }
 
 // Called strictly after server-side ORCID OAuth 2.0 code exchange succeeds.
-export function completeVerifiedOrcidLogin(input: {
+export async function completeVerifiedOrcidLogin(input: {
   orcidId: string;
   verifiedName: string;
-}): { token: string; user: UserProfile } | { error: string; status: number } {
+}): Promise<
+  { token: string; user: UserProfile } | { error: string; status: number }
+> {
   const cleanedOrcid = input.orcidId.trim().toUpperCase();
   if (!ORCID_REGEX.test(cleanedOrcid)) {
     return { error: 'Invalid ORCID identifier.', status: 400 };
@@ -802,89 +876,262 @@ export function completeVerifiedOrcidLogin(input: {
   const syntheticEmail = `${cleanedOrcid.toLowerCase()}@orcid.silacia.co.za.local`;
   const legacyEmail = `${cleanedOrcid.toLowerCase()}@orcid.research-os.local`;
 
-  db.exec('BEGIN IMMEDIATE');
-  let committed = false;
-  try {
-    const byOrcid = getUserByVerifiedOrcid(cleanedOrcid);
-    const byNewEmail = getUserByEmail(syntheticEmail);
-    const byLegacyEmail = getUserByEmail(legacyEmail);
-    const existing =
+  const findExistingOrcid = async () => {
+    const [byOrcid, byNewEmail, byLegacyEmail] = await Promise.all([
+      getUserByVerifiedOrcid(cleanedOrcid),
+      getUserByEmail(syntheticEmail),
+      getUserByEmail(legacyEmail),
+    ]);
+    return (
       byOrcid ||
       (byNewEmail?.profile.ssoProvider === 'orcid' ? byNewEmail : null) ||
-      (byLegacyEmail?.profile.ssoProvider === 'orcid' ? byLegacyEmail : null);
+      (byLegacyEmail?.profile.ssoProvider === 'orcid' ? byLegacyEmail : null)
+    );
+  };
 
-    let targetProfile: UserProfile;
-    const now = new Date().toISOString();
+  const existing = await findExistingOrcid();
+  const now = new Date().toISOString();
 
-    if (existing) {
-      existing.profile.lastLoginAt = now;
-      existing.profile.orcidId = cleanedOrcid;
-      if (input.verifiedName.trim()) {
-        existing.profile.orcidVerifiedName = input.verifiedName.trim();
-      }
-      updateUserRecord(existing);
-      targetProfile = existing.profile;
-    } else {
-      const policy = getAdminPolicy();
-      if (!policy.allowSelfRegistration) {
-        db.exec('ROLLBACK');
-        return {
-          error:
-            'New ORCID self-registration is currently restricted by your administrator.',
-          status: 403,
-        };
-      }
-      const { salt, hash } = hashPassword(crypto.randomBytes(32).toString('hex'));
-      targetProfile = {
-        id: `usr_${crypto.randomBytes(8).toString('hex')}`,
-        fullName: input.verifiedName.trim() || cleanedOrcid,
-        email: syntheticEmail,
-        country: 'South Africa',
-        organisation: 'ORCID Scholarly Network',
-        role: 'Academic researcher',
-        accessTier: 'individual',
-        interests: [],
-        orcidId: cleanedOrcid,
-        orcidVerifiedName: input.verifiedName.trim() || cleanedOrcid,
-        mfaEnabled: false,
-        onboardingCompleted: false,
-        ssoProvider: 'orcid',
-        tokenBalance: WELCOME_FREE_TOKENS,
-        welcomeBonusGranted: true,
-        createdAt: now,
-        lastLoginAt: now,
-      };
-      insertUser({
-        profile: targetProfile,
-        passwordSalt: salt,
-        passwordHash: hash,
-      });
-      insertTokenTransactionRow({
-        id: `tok_welcome_${targetProfile.id}`,
-        userId: targetProfile.id,
-        kind: 'welcome_grant',
-        tokensDelta: WELCOME_FREE_TOKENS,
-        balanceAfter: WELCOME_FREE_TOKENS,
-        amountUsdCents: null,
-        referenceId: 'WELCOME-100K',
-        description: 'First-time sign-up welcome grant (100,000 free tokens)',
-        createdAt: now,
-      });
+  if (existing) {
+    existing.profile.lastLoginAt = now;
+    existing.profile.orcidId = cleanedOrcid;
+    if (input.verifiedName.trim()) {
+      existing.profile.orcidVerifiedName = input.verifiedName.trim();
     }
+    await updateUserRecord(existing);
+    return issueSessionForUser(existing.profile);
+  }
 
-    db.exec('COMMIT');
-    committed = true;
-    return issueSessionForUser(targetProfile);
+  const policy = await getAdminPolicy();
+  if (!policy.allowSelfRegistration) {
+    return {
+      error:
+        'New ORCID self-registration is currently restricted by your administrator.',
+      status: 403,
+    };
+  }
+
+  const { salt, hash } = hashPassword(crypto.randomBytes(32).toString('hex'));
+  const targetProfile: UserProfile = {
+    id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+    fullName: input.verifiedName.trim() || cleanedOrcid,
+    email: syntheticEmail,
+    country: 'South Africa',
+    organisation: 'ORCID Scholarly Network',
+    role: 'Academic researcher',
+    accessTier: 'individual',
+    interests: [],
+    orcidId: cleanedOrcid,
+    orcidVerifiedName: input.verifiedName.trim() || cleanedOrcid,
+    mfaEnabled: false,
+    onboardingCompleted: false,
+    ssoProvider: 'orcid',
+    tokenBalance: WELCOME_FREE_TOKENS,
+    welcomeBonusGranted: true,
+    createdAt: now,
+    lastLoginAt: now,
+  };
+
+  try {
+    await insertUser({
+      profile: targetProfile,
+      passwordSalt: salt,
+      passwordHash: hash,
+    });
   } catch (err) {
-    if (!committed) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
+    if (isUniqueConstraintError(err)) {
+      const raced = await findExistingOrcid();
+      if (raced) {
+        raced.profile.lastLoginAt = now;
+        await updateUserRecord(raced);
+        return issueSessionForUser(raced.profile);
       }
+      return {
+        error: 'An account linked to this ORCID already exists.',
+        status: 409,
+      };
     }
     throw err;
   }
+
+  try {
+    await insertTokenTransactionRow({
+      id: `tok_welcome_${targetProfile.id}`,
+      userId: targetProfile.id,
+      kind: 'welcome_grant',
+      tokensDelta: WELCOME_FREE_TOKENS,
+      balanceAfter: WELCOME_FREE_TOKENS,
+      amountUsdCents: null,
+      referenceId: 'WELCOME-100K',
+      description: 'First-time sign-up welcome grant (100,000 free tokens)',
+      createdAt: now,
+    });
+  } catch (err) {
+    await deleteUserById(targetProfile.id).catch(() => {});
+    throw err;
+  }
+
+  return issueSessionForUser(targetProfile);
+}
+
+// Called strictly after server-side Ory OAuth 2.0 / OIDC code exchange & userinfo fetch succeed.
+export async function completeVerifiedOryLogin(input: {
+  oryIdentityId: string;
+  email?: string;
+  emailVerified: boolean;
+  fullName: string;
+}): Promise<
+  { token: string; user: UserProfile } | { error: string; status: number }
+> {
+  const sub = input.oryIdentityId.trim();
+  if (!sub || sub.length > 256) {
+    return { error: 'Invalid institutional SSO identifier.', status: 400 };
+  }
+
+  const normalizedEmail = input.email ? input.email.trim().toLowerCase() : '';
+  const hasVerifiedEmail = Boolean(
+    normalizedEmail &&
+      normalizedEmail.length <= 254 &&
+      EMAIL_REGEX.test(normalizedEmail) &&
+      input.emailVerified === true
+  );
+
+  const directories = hasVerifiedEmail ? await listInstitutionDirectories() : [];
+  const emailDomain = hasVerifiedEmail ? normalizedEmail.split('@')[1] || '' : '';
+  const matchedDirectory = hasVerifiedEmail
+    ? directories.find((d) => d.domain.toLowerCase() === emailDomain)
+    : undefined;
+
+  const now = new Date().toISOString();
+
+  const applyVerifiedDirectoryUpgrade = (profile: UserProfile) => {
+    if (matchedDirectory && profile.accessTier === 'individual') {
+      profile.accessTier = 'institutional';
+      if (
+        !profile.organisation ||
+        profile.organisation === 'Independent Research' ||
+        profile.organisation === 'Ory Federated Identity'
+      ) {
+        profile.organisation = matchedDirectory.name;
+      }
+      if (!profile.country || profile.country === 'South Africa') {
+        profile.country = matchedDirectory.country;
+      }
+    }
+  };
+
+  const existingByOry = await getUserByOryIdentityId(sub);
+  if (existingByOry) {
+    existingByOry.profile.lastLoginAt = now;
+    applyVerifiedDirectoryUpgrade(existingByOry.profile);
+    await updateUserRecord(existingByOry);
+    return issueSessionForUser(existingByOry.profile);
+  }
+
+  // Only link to an existing email account when Ory explicitly asserts email_verified === true.
+  if (hasVerifiedEmail) {
+    const existingByEmail = await getUserByEmail(normalizedEmail);
+    if (existingByEmail) {
+      if (existingByEmail.profile.accessTier === 'administrator') {
+        return {
+          error:
+            'Administrator accounts must sign in through the Administrator tab.',
+          status: 403,
+        };
+      }
+      if (
+        existingByEmail.oryIdentityId &&
+        existingByEmail.oryIdentityId !== sub
+      ) {
+        return {
+          error: 'This email is already linked to a different SSO identity.',
+          status: 409,
+        };
+      }
+      existingByEmail.oryIdentityId = sub;
+      existingByEmail.profile.lastLoginAt = now;
+      applyVerifiedDirectoryUpgrade(existingByEmail.profile);
+      await updateUserRecord(existingByEmail);
+      return issueSessionForUser(existingByEmail.profile);
+    }
+  }
+
+  const policy = await getAdminPolicy();
+  if (!policy.allowSelfRegistration) {
+    return {
+      error:
+        'New institutional SSO registration is currently restricted by your administrator.',
+      status: 403,
+    };
+  }
+
+  const targetEmail = hasVerifiedEmail
+    ? normalizedEmail
+    : `ory_${sha256Hex(sub).slice(0, 24)}@ory.silacia.co.za.local`;
+
+  const displayName =
+    input.fullName.trim().slice(0, 120) ||
+    (hasVerifiedEmail ? normalizedEmail.split('@')[0] : 'Institutional Researcher');
+
+  const targetProfile: UserProfile = {
+    id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+    fullName: displayName,
+    email: targetEmail,
+    country: matchedDirectory?.country || 'South Africa',
+    organisation: matchedDirectory?.name || 'Ory Federated Identity',
+    role: 'Academic researcher',
+    accessTier: matchedDirectory ? 'institutional' : 'individual',
+    interests: [],
+    mfaEnabled: false,
+    onboardingCompleted: false,
+    ssoProvider: matchedDirectory ? 'institutional_sso' : 'ory',
+    tokenBalance: WELCOME_FREE_TOKENS,
+    welcomeBonusGranted: true,
+    createdAt: now,
+    lastLoginAt: now,
+  };
+
+  try {
+    await insertUser({
+      profile: targetProfile,
+      passwordSalt: '',
+      passwordHash: '',
+      oryIdentityId: sub,
+    });
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      const raced = await getUserByOryIdentityId(sub);
+      if (raced) {
+        raced.profile.lastLoginAt = now;
+        await updateUserRecord(raced);
+        return issueSessionForUser(raced.profile);
+      }
+      return {
+        error: 'An account linked to this institutional identity already exists.',
+        status: 409,
+      };
+    }
+    throw err;
+  }
+
+  try {
+    await insertTokenTransactionRow({
+      id: `tok_welcome_${targetProfile.id}`,
+      userId: targetProfile.id,
+      kind: 'welcome_grant',
+      tokensDelta: WELCOME_FREE_TOKENS,
+      balanceAfter: WELCOME_FREE_TOKENS,
+      amountUsdCents: null,
+      referenceId: 'WELCOME-100K',
+      description: 'First-time sign-up welcome grant (100,000 free tokens)',
+      createdAt: now,
+    });
+  } catch (err) {
+    await deleteUserById(targetProfile.id).catch(() => {});
+    throw err;
+  }
+
+  return issueSessionForUser(targetProfile);
 }
 
 export async function requestPasswordReset(
@@ -906,13 +1153,13 @@ export async function requestPasswordReset(
   if (!EMAIL_REGEX.test(email) || !isDeliverableEmail(email)) {
     return genericResponse;
   }
-  const stored = getUserByEmail(email);
+  const stored = await getUserByEmail(email);
   if (!stored) {
     return genericResponse;
   }
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = sha256Hex(rawToken);
-  saveAuthChallenge({
+  await saveAuthChallenge({
     id: tokenHash,
     kind: 'reset',
     userIdOrEmail: email,
@@ -927,16 +1174,16 @@ export async function requestPasswordReset(
     appOrigin,
   });
   if (!sent.ok) {
-    deleteAuthChallenge(tokenHash);
+    await deleteAuthChallenge(tokenHash);
     return { error: sent.error, status: 502 };
   }
   return genericResponse;
 }
 
-export function completePasswordReset(input: {
+export async function completePasswordReset(input: {
   token: string;
   newPassword: string;
-}): { ok: true } | { error: string; status: number } {
+}): Promise<{ ok: true } | { error: string; status: number }> {
   const rawToken = input.token.trim();
   if (rawToken.length < 16 || rawToken.length > 256) {
     return { error: 'Reset token is invalid or expired.', status: 400 };
@@ -951,29 +1198,29 @@ export function completePasswordReset(input: {
     };
   }
   const tokenHash = sha256Hex(rawToken);
-  const challenge = getAuthChallenge(tokenHash, 'reset');
+  const challenge = await getAuthChallenge(tokenHash, 'reset');
   if (
     !challenge ||
     Date.now() > challenge.expiresAt ||
     !timingSafeStringEqual(challenge.secretCode, tokenHash)
   ) {
-    if (challenge) deleteAuthChallenge(challenge.id);
+    if (challenge) await deleteAuthChallenge(challenge.id);
     return { error: 'Reset token is invalid or expired.', status: 400 };
   }
-  const stored = getUserByEmail(challenge.userIdOrEmail);
+  const stored = await getUserByEmail(challenge.userIdOrEmail);
   if (!stored) {
-    deleteAuthChallenge(challenge.id);
+    await deleteAuthChallenge(challenge.id);
     return { error: 'Account not found.', status: 404 };
   }
   const { salt, hash } = hashPassword(input.newPassword);
   stored.passwordSalt = salt;
   stored.passwordHash = hash;
-  updateUserRecord(stored);
-  deleteAuthChallenge(challenge.id);
+  await updateUserRecord(stored);
+  await deleteAuthChallenge(challenge.id);
   return { ok: true };
 }
 
-export function updateUserProfile(
+export async function updateUserProfile(
   userId: string,
   updates: {
     role?: ResearchRoleOption;
@@ -985,8 +1232,8 @@ export function updateUserProfile(
     organisation?: string;
     country?: string;
   }
-): UserProfile | { error: string; status: number } | null {
-  const stored = getUserById(userId);
+): Promise<UserProfile | { error: string; status: number } | null> {
+  const stored = await getUserById(userId);
   if (!stored) return null;
 
   if (updates.role && VALID_ROLES.includes(updates.role)) {
@@ -1019,7 +1266,7 @@ export function updateUserProfile(
       updates.orcidVerifiedName.trim() || undefined;
   }
   if (typeof updates.mfaEnabled === 'boolean') {
-    const policy = getAdminPolicy();
+    const policy = await getAdminPolicy();
     if (
       stored.profile.accessTier === 'institutional' &&
       policy.requireInstitutionalMfa &&
@@ -1061,17 +1308,56 @@ export function updateUserProfile(
     stored.profile.country = updates.country.trim();
   }
 
-  updateUserRecord(stored);
+  await updateUserRecord(stored);
   return stored.profile;
 }
 
-export function revokeToken(jti?: string): void {
-  if (jti) revokeTokenInDb(jti);
+export async function revokeToken(jti?: string): Promise<void> {
+  if (jti) await revokeTokenInDb(jti);
 }
 
-export function getAdminOverview() {
-  const users = listAllUserProfiles();
-  const policy = getAdminPolicy();
+export async function deleteOwnAccount(input: {
+  userId: string;
+  password?: string;
+}): Promise<{ ok: true } | { error: string; status: number }> {
+  const stored = await getUserById(input.userId);
+  if (!stored) {
+    return { error: 'Account not found.', status: 404 };
+  }
+  if (stored.profile.accessTier === 'administrator') {
+    return {
+      error:
+        'Administrator governance accounts cannot be self-deleted. Reassign administrator access first.',
+      status: 403,
+    };
+  }
+  if (
+    stored.profile.ssoProvider === 'credentials' &&
+    stored.passwordSalt &&
+    stored.passwordHash
+  ) {
+    const provided = typeof input.password === 'string' ? input.password : '';
+    if (
+      !provided ||
+      provided.length > MAX_PASSWORD_LENGTH ||
+      !verifyPassword(provided, stored.passwordSalt, stored.passwordHash)
+    ) {
+      return { error: 'Current password is incorrect.', status: 401 };
+    }
+  }
+  const deleted = await deleteUserById(stored.profile.id);
+  if (!deleted) {
+    return { error: 'Account not found.', status: 404 };
+  }
+  return { ok: true };
+}
+
+export async function getAdminOverview() {
+  const [users, policy, institutionDirectories] = await Promise.all([
+    listAllUserProfiles(),
+    getAdminPolicy(),
+    listInstitutionDirectories(),
+  ]);
   return {
     users,
     policy: {
@@ -1080,7 +1366,7 @@ export function getAdminOverview() {
       enforceOrcidForPublish: policy.enforceOrcidForPublish,
       defaultDataResidency: policy.defaultDataResidency,
     },
-    institutionDirectories: listInstitutionDirectories(),
+    institutionDirectories,
     stats: {
       totalUsers: users.length,
       institutionalUsers: users.filter(
@@ -1094,15 +1380,15 @@ export function getAdminOverview() {
   };
 }
 
-export function adminUpdateUserAccess(
+export async function adminUpdateUserAccess(
   targetUserId: string,
   updates: {
     accessTier?: AuthAccessTier;
     role?: ResearchRoleOption;
     mfaEnabled?: boolean;
   }
-): UserProfile | null {
-  const stored = getUserById(targetUserId);
+): Promise<UserProfile | null> {
+  const stored = await getUserById(targetUserId);
   if (!stored) return null;
   if (
     updates.accessTier &&
@@ -1116,11 +1402,11 @@ export function adminUpdateUserAccess(
   if (typeof updates.mfaEnabled === 'boolean') {
     stored.profile.mfaEnabled = updates.mfaEnabled;
   }
-  updateUserRecord(stored);
+  await updateUserRecord(stored);
   return stored.profile;
 }
 
-export function adminUpdatePolicy(updates: {
+export async function adminUpdatePolicy(updates: {
   requireInstitutionalMfa?: unknown;
   allowSelfRegistration?: unknown;
   enforceOrcidForPublish?: unknown;
@@ -1139,7 +1425,7 @@ export function adminUpdatePolicy(updates: {
   if (typeof updates.defaultDataResidency === 'string') {
     sanitized.defaultDataResidency = updates.defaultDataResidency;
   }
-  const saved = saveAdminPolicy(sanitized);
+  const saved = await saveAdminPolicy(sanitized);
   return {
     requireInstitutionalMfa: saved.requireInstitutionalMfa,
     allowSelfRegistration: saved.allowSelfRegistration,
@@ -1148,14 +1434,15 @@ export function adminUpdatePolicy(updates: {
   };
 }
 
-export function adminAddDirectory(input: {
+export async function adminAddDirectory(input: {
   domain?: string;
   name?: string;
   country?: string;
   protocol?: string;
-}):
+}): Promise<
   | { institutionDirectories: InstitutionSsoDirectory[] }
-  | { error: string; status: number } {
+  | { error: string; status: number }
+> {
   const domain = (input.domain || '').trim().toLowerCase().replace(/^@/, '');
   const name = (input.name || '').trim();
   const country = (input.country || '').trim();
@@ -1171,7 +1458,7 @@ export function adminAddDirectory(input: {
     return { error: 'Country is required.', status: 400 };
   }
 
-  const institutionDirectories = upsertInstitutionDirectory({
+  const institutionDirectories = await upsertInstitutionDirectory({
     domain,
     name,
     country,
@@ -1180,14 +1467,15 @@ export function adminAddDirectory(input: {
   return { institutionDirectories };
 }
 
-export function adminRemoveDirectory(domainRaw: string):
+export async function adminRemoveDirectory(domainRaw: string): Promise<
   | { institutionDirectories: InstitutionSsoDirectory[] }
-  | { error: string; status: number } {
+  | { error: string; status: number }
+> {
   const domain = (domainRaw || '').trim().toLowerCase();
   if (!domain) {
     return { error: 'Directory domain is required.', status: 400 };
   }
-  const result = deleteInstitutionDirectory(domain);
+  const result = await deleteInstitutionDirectory(domain);
   if (!result.deleted) {
     return { error: 'Institution directory not found.', status: 404 };
   }

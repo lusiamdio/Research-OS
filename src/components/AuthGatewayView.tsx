@@ -108,6 +108,11 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   const [requireInstitutionalMfa, setRequireInstitutionalMfa] = useState(false);
   const [emailConfigured, setEmailConfigured] = useState(true);
   const [orcidOauthConfigured, setOrcidOauthConfigured] = useState(false);
+  const [institutionalSsoConfigured, setInstitutionalSsoConfigured] =
+    useState(false);
+  const [oryAuthorizeOrigin, setOryAuthorizeOrigin] = useState<string | null>(
+    null
+  );
   const [directories, setDirectories] = useState<InstitutionSsoDirectory[]>([]);
 
   // Login form state
@@ -158,9 +163,10 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetNotice, setResetNotice] = useState('');
 
-  // ORCID OAuth popup tracking
+  // OAuth / Institutional SSO popup tracking
   const oauthPopupRef = useRef<Window | null>(null);
   const oauthPollRef = useRef<number | null>(null);
+  const activeOauthProviderRef = useRef<'orcid' | 'ory'>('orcid');
 
   // Onboarding state
   const [pendingToken, setPendingToken] = useState(
@@ -264,6 +270,12 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
         setRequireInstitutionalMfa(Boolean(data.requireInstitutionalMfa));
         setEmailConfigured(data.emailConfigured !== false);
         setOrcidOauthConfigured(Boolean(data.orcidOauthConfigured));
+        setInstitutionalSsoConfigured(Boolean(data.institutionalSsoConfigured));
+        setOryAuthorizeOrigin(
+          typeof data.oryAuthorizeOrigin === 'string' && data.oryAuthorizeOrigin
+            ? data.oryAuthorizeOrigin
+            : null
+        );
         if (Array.isArray(data.institutionDirectories)) {
           setDirectories(data.institutionDirectories);
           if (data.institutionDirectories[0]?.domain) {
@@ -483,6 +495,8 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       if (!oauthPopupRef.current || event.source !== oauthPopupRef.current) return;
       const payload = event.data as { type?: string; error?: string } | null;
       if (!payload || typeof payload !== 'object') return;
+      const providerLabel =
+        activeOauthProviderRef.current === 'ory' ? 'Institutional SSO' : 'ORCID';
       if (payload.type === 'OAUTH_AUTH_SUCCESS') {
         oauthPopupRef.current = null;
         if (oauthPollRef.current !== null) {
@@ -492,7 +506,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
         const ok = await hydrateSessionAfterOAuth();
         if (!ok) {
           setErrorMsg(
-            'ORCID verified, but the browser blocked the session cookie. Try opening SILACIA in a full tab.'
+            `${providerLabel} verified, but the browser blocked the session cookie. Try opening SILACIA in a full tab.`
           );
         }
         setSubmitting(false);
@@ -502,13 +516,47 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
           window.clearInterval(oauthPollRef.current);
           oauthPollRef.current = null;
         }
-        setErrorMsg(payload.error || 'ORCID sign-in failed.');
+        setErrorMsg(payload.error || `${providerLabel} sign-in failed.`);
         setSubmitting(false);
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   });
+
+  const openOAuthPopup = (
+    authorizeUrl: string,
+    windowName: string,
+    provider: 'orcid' | 'ory'
+  ) => {
+    activeOauthProviderRef.current = provider;
+    const providerLabel = provider === 'ory' ? 'Institutional SSO' : 'ORCID';
+    const popup = window.open(authorizeUrl, windowName, 'width=600,height=700');
+    if (!popup) {
+      setErrorMsg(
+        `Please allow popups for this site to sign in with ${providerLabel}.`
+      );
+      setSubmitting(false);
+      return;
+    }
+    oauthPopupRef.current = popup;
+    if (oauthPollRef.current !== null) {
+      window.clearInterval(oauthPollRef.current);
+    }
+    oauthPollRef.current = window.setInterval(async () => {
+      if (!oauthPopupRef.current || oauthPopupRef.current.closed) {
+        if (oauthPollRef.current !== null) {
+          window.clearInterval(oauthPollRef.current);
+          oauthPollRef.current = null;
+        }
+        if (oauthPopupRef.current) {
+          oauthPopupRef.current = null;
+          await hydrateSessionAfterOAuth();
+          setSubmitting(false);
+        }
+      }
+    }, 500);
+  };
 
   const handleOrcidOAuthLogin = async () => {
     if (!orcidOauthConfigured || submitting) return;
@@ -527,36 +575,51 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       if (parsed.protocol !== 'https:' || parsed.hostname !== 'orcid.org') {
         throw new Error('Unexpected ORCID authorization URL.');
       }
-      const popup = window.open(
-        parsed.toString(),
-        'silacia_orcid_oauth',
-        'width=600,height=700'
-      );
-      if (!popup) {
-        setErrorMsg('Please allow popups for this site to sign in with ORCID.');
-        setSubmitting(false);
-        return;
-      }
-      oauthPopupRef.current = popup;
-      if (oauthPollRef.current !== null) {
-        window.clearInterval(oauthPollRef.current);
-      }
-      oauthPollRef.current = window.setInterval(async () => {
-        if (!oauthPopupRef.current || oauthPopupRef.current.closed) {
-          if (oauthPollRef.current !== null) {
-            window.clearInterval(oauthPollRef.current);
-            oauthPollRef.current = null;
-          }
-          if (oauthPopupRef.current) {
-            oauthPopupRef.current = null;
-            await hydrateSessionAfterOAuth();
-            setSubmitting(false);
-          }
-        }
-      }, 500);
+      openOAuthPopup(parsed.toString(), 'silacia_orcid_oauth', 'orcid');
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Unable to start ORCID sign-in.'
+      );
+      setSubmitting(false);
+    }
+  };
+
+  const handleOrySsoLogin = async () => {
+    if (!institutionalSsoConfigured || !oryAuthorizeOrigin || submitting) return;
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      const trimmedEmail = email.trim();
+      const query =
+        trimmedEmail &&
+        trimmedEmail.length <= 254 &&
+        /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)
+          ? `?login_hint=${encodeURIComponent(trimmedEmail)}`
+          : '';
+      const res = await fetch(`/api/auth/ory/url${query}`, {
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'SILACIA-App' },
+      });
+      const data = await res.json();
+      if (!res.ok || typeof data.url !== 'string') {
+        throw new Error(
+          data.error || 'Unable to start Institutional SSO sign-in.'
+        );
+      }
+      const parsed = new URL(data.url);
+      if (
+        parsed.protocol !== 'https:' ||
+        parsed.origin !== oryAuthorizeOrigin ||
+        parsed.pathname !== '/oauth2/auth'
+      ) {
+        throw new Error('Unexpected Institutional SSO authorization URL.');
+      }
+      openOAuthPopup(parsed.toString(), 'silacia_ory_oauth', 'ory');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Unable to start Institutional SSO sign-in.'
       );
       setSubmitting(false);
     }
@@ -1458,29 +1521,53 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                   )}
 
                   {accessTier === 'institutional' && (
-                    <div className="space-y-2 text-center text-xs text-slate-600 pt-1">
-                      <p className="text-[11px] text-slate-500 leading-relaxed">
-                        Sign in with your accredited institutional email and password.
-                        External SAML 2.0 / OIDC identity federation is enabled per
-                        partner once connected by an administrator.
-                      </p>
-                      {allowSelfRegistration && (
-                        <div>
-                          First time here?{' '}
+                    <>
+                      {institutionalSsoConfigured && (
+                        <>
+                          <div className="flex items-center gap-3">
+                            <div className="h-px flex-1 bg-slate-300/70" />
+                            <span className="text-[11px] font-medium tracking-[0.14em] uppercase text-slate-400">
+                              OR CONTINUE WITH
+                            </span>
+                            <div className="h-px flex-1 bg-slate-300/70" />
+                          </div>
+
                           <button
                             type="button"
-                            onClick={() => {
-                              setRegEmail('');
-                              navigateGatewayMode('signup');
-                              setErrorMsg(null);
-                            }}
-                            className="font-semibold text-[#4776A8] hover:underline"
+                            disabled={submitting}
+                            onClick={handleOrySsoLogin}
+                            className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs bg-white hover:bg-slate-100 disabled:opacity-50 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
                           >
-                            Register with your institutional email
+                            <ShieldCheck className="w-3.5 h-3.5 text-[#D5B46B]" />
+                            Continue with Institutional SSO
                           </button>
-                        </div>
+                        </>
                       )}
-                    </div>
+
+                      <div className="space-y-2 text-center text-xs text-slate-600 pt-1">
+                        <p className="text-[11px] text-slate-500 leading-relaxed">
+                          {institutionalSsoConfigured
+                            ? "Sign in with your accredited institutional email and password, or continue directly with your organisation's SSO identity."
+                            : 'Sign in with your accredited institutional email and password. External SAML 2.0 / OIDC identity federation is enabled per partner once connected by an administrator.'}
+                        </p>
+                        {allowSelfRegistration && (
+                          <div>
+                            First time here?{' '}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRegEmail('');
+                                navigateGatewayMode('signup');
+                                setErrorMsg(null);
+                              }}
+                              className="font-semibold text-[#4776A8] hover:underline"
+                            >
+                              Register with your institutional email
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </>
                   )}
                 </div>
               )}

@@ -55,6 +55,9 @@ interface AdminOverviewData {
     orcidTokenUrl?: string;
     orcidCallbackUrl?: string;
     institutionalSsoConfigured: boolean;
+    oryAuthorizeUrl?: string;
+    oryTokenUrl?: string;
+    oryCallbackUrl?: string;
     databaseMode: string;
   };
 }
@@ -93,14 +96,16 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
   const [newDirCountry, setNewDirCountry] = useState('');
   const [newDirProtocol, setNewDirProtocol] = useState<'SAML 2.0' | 'OIDC'>('SAML 2.0');
   const [dirBusy, setDirBusy] = useState(false);
-  const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
 
-  const handleCopyWebhook = async (url: string) => {
+  const handleCopyUrl = async (url: string) => {
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(url);
-        setCopiedWebhook(true);
-        window.setTimeout(() => setCopiedWebhook(false), 2000);
+        setCopiedUrl(url);
+        window.setTimeout(() => {
+          setCopiedUrl((prev) => (prev === url ? null : prev));
+        }, 2000);
       }
     } catch {
       // ignore clipboard restrictions inside iframe
@@ -464,12 +469,12 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                         <button
                           type="button"
                           onClick={() =>
-                            handleCopyWebhook(data.configuration!.stripeWebhookUrl)
+                            handleCopyUrl(data.configuration!.stripeWebhookUrl)
                           }
                           aria-label="Copy Stripe webhook endpoint URL"
                           className="inline-flex items-center gap-1 shrink-0 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline"
                         >
-                          {copiedWebhook ? (
+                          {copiedUrl === data.configuration.stripeWebhookUrl ? (
                             <>
                               <Check className="w-3 h-3" />
                               Copied
@@ -550,19 +555,60 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
 
                     <div>
                       <dt className="text-slate-400">Institutional SSO (SAML / OIDC)</dt>
-                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300">
-                        {data.configuration.institutionalSsoConfigured
-                          ? 'Configured'
-                          : 'Not set — email and password active'}
+                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300 space-y-1">
+                        <div>
+                          {data.configuration.institutionalSsoConfigured
+                            ? 'Configured (Ory OIDC / SAML 2.0)'
+                            : 'Not set — email and password active'}
+                        </div>
+                        {data.configuration.oryAuthorizeUrl && (
+                          <div className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                            Authorize: {data.configuration.oryAuthorizeUrl}
+                          </div>
+                        )}
+                        {data.configuration.oryTokenUrl && (
+                          <div className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                            Token: {data.configuration.oryTokenUrl}
+                          </div>
+                        )}
+                        {data.configuration.oryCallbackUrl && (
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                              Callback: {data.configuration.oryCallbackUrl}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleCopyUrl(data.configuration!.oryCallbackUrl!)
+                              }
+                              aria-label="Copy Institutional SSO callback URL"
+                              className="inline-flex items-center gap-1 shrink-0 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline"
+                            >
+                              {copiedUrl === data.configuration.oryCallbackUrl ? (
+                                <>
+                                  <Check className="w-3 h-3" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  Copy
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        )}
                       </dd>
                     </div>
 
                     <div className="sm:col-span-2">
                       <dt className="text-slate-400">Data Storage</dt>
                       <dd className="mt-0.5 text-slate-700 dark:text-slate-300">
-                        {data.configuration.databaseMode === 'local_sqlite'
-                          ? 'Local SQLite — migrate to a hosted database before public launch'
-                          : data.configuration.databaseMode}
+                        {data.configuration.databaseMode === 'supabase_postgres'
+                          ? 'Supabase PostgreSQL (hosted)'
+                          : data.configuration.databaseMode === 'local_sqlite'
+                            ? 'Local SQLite — migrate to a hosted database before public launch'
+                            : data.configuration.databaseMode}
                       </dd>
                     </div>
                   </dl>
