@@ -18,9 +18,9 @@ import type {
   ResearchRoleOption,
   UserProfile,
 } from '../types/research';
+import { apiFetch } from '../utils/api';
 
 interface AdminConsoleViewProps {
-  sessionToken: string;
   currentUser: UserProfile;
   onPolicyUpdated?: (policy: PlatformPolicyState) => void;
   onCurrentUserUpdated?: (user: UserProfile) => void;
@@ -50,6 +50,7 @@ interface AdminOverviewData {
     stripeMode: 'live' | 'test' | null;
     sessionSecretConfigured: boolean;
     emailConfigured: boolean;
+    emailFrom?: string;
     orcidOauthConfigured: boolean;
     orcidAuthorizeUrl?: string;
     orcidTokenUrl?: string;
@@ -59,6 +60,7 @@ interface AdminOverviewData {
     oryTokenUrl?: string;
     oryCallbackUrl?: string;
     databaseMode: string;
+    schemaReady?: boolean;
   };
 }
 
@@ -72,16 +74,7 @@ const ROLES: ResearchRoleOption[] = [
   'Institutional administrator',
 ];
 
-const RESIDENCY_OPTIONS = [
-  'Africa & EU Sovereign Isolation',
-  'South Africa Sovereign Node (POPIA)',
-  'Kenya & East Africa Regional Cluster',
-  'European Union Sovereign Cloud (GDPR)',
-  'Global Multi-Region Federated',
-];
-
 export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
-  sessionToken,
   currentUser,
   onPolicyUpdated,
   onCurrentUserUpdated,
@@ -97,6 +90,11 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
   const [newDirProtocol, setNewDirProtocol] = useState<'SAML 2.0' | 'OIDC'>('SAML 2.0');
   const [dirBusy, setDirBusy] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [sendingTestEmail, setSendingTestEmail] = useState(false);
+  const [testEmailStatus, setTestEmailStatus] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   const handleCopyUrl = async (url: string) => {
     try {
@@ -116,9 +114,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/admin/overview', {
-        headers: { Authorization: `Bearer ${sessionToken}` },
-      });
+      const res = await apiFetch('/api/admin/overview');
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Failed to load admin overview.');
       setData(json);
@@ -133,7 +129,32 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
 
   useEffect(() => {
     loadOverview();
-  }, [sessionToken]);
+  }, []);
+
+  const handleSendTestEmail = async () => {
+    if (sendingTestEmail) return;
+    setSendingTestEmail(true);
+    setTestEmailStatus(null);
+    try {
+      const res = await apiFetch('/api/admin/email/test', { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || 'Test email delivery failed.');
+      }
+      setTestEmailStatus({
+        ok: true,
+        message: json.message || `Test email sent to ${currentUser.email}.`,
+      });
+    } catch (err) {
+      setTestEmailStatus({
+        ok: false,
+        message:
+          err instanceof Error ? err.message : 'Test email delivery failed.',
+      });
+    } finally {
+      setSendingTestEmail(false);
+    }
+  };
 
   const handleUpdateUser = async (
     targetId: string,
@@ -146,14 +167,14 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
     setSavingId(targetId);
     setError(null);
     try {
-      const res = await fetch(`/api/admin/users/${targetId}/access`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify(updates),
-      });
+      const res = await apiFetch(
+        `/api/admin/users/${encodeURIComponent(targetId)}/access`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updates),
+        }
+      );
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Role update failed.');
       if (json.user && json.user.id === currentUser.id) {
@@ -172,12 +193,9 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
   ) => {
     setError(null);
     try {
-      const res = await fetch('/api/admin/policy', {
+      const res = await apiFetch('/api/admin/policy', {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates),
       });
       const json = await res.json();
@@ -195,12 +213,9 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
     setDirBusy(true);
     setError(null);
     try {
-      const res = await fetch('/api/admin/directories', {
+      const res = await apiFetch('/api/admin/directories', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           domain: newDirDomain.trim(),
           name: newDirName.trim(),
@@ -229,12 +244,9 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
     setDirBusy(true);
     setError(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/admin/directories/${encodeURIComponent(domain)}`,
-        {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${sessionToken}` },
-        }
+        { method: 'DELETE' }
       );
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Failed to remove directory.');
@@ -419,22 +431,28 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                             : (u.tokenBalance ?? 0).toLocaleString()}
                         </td>
                         <td className="py-3 text-right">
-                          <button
-                            type="button"
-                            disabled={savingId === u.id}
-                            onClick={() =>
-                              handleUpdateUser(u.id, {
-                                mfaEnabled: !u.mfaEnabled,
-                              })
-                            }
-                            className={`font-mono-tabular text-xs font-medium ${
-                              u.mfaEnabled
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                            }`}
-                          >
-                            {u.mfaEnabled ? 'Enabled' : 'Off'}
-                          </button>
+                          {u.accessTier === 'administrator' ? (
+                            <span className="font-mono-tabular text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                              Required
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={savingId === u.id}
+                              onClick={() =>
+                                handleUpdateUser(u.id, {
+                                  mfaEnabled: !u.mfaEnabled,
+                                })
+                              }
+                              className={`font-mono-tabular text-xs font-medium ${
+                                u.mfaEnabled
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                              }`}
+                            >
+                              {u.mfaEnabled ? 'Enabled' : 'Off'}
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -511,10 +529,49 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
 
                     <div>
                       <dt className="text-slate-400">Transactional Email</dt>
-                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300">
-                        {data.configuration.emailConfigured
-                          ? 'Configured'
-                          : 'Not set — required for MFA and password reset'}
+                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300 space-y-1.5">
+                        <div>
+                          {data.configuration.emailConfigured
+                            ? 'Configured'
+                            : 'Not set — required for MFA and password reset'}
+                        </div>
+                        {data.configuration.emailFrom && (
+                          <div className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                            From: {data.configuration.emailFrom}
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={
+                              sendingTestEmail ||
+                              !data.configuration.emailConfigured
+                            }
+                            onClick={handleSendTestEmail}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-md transition-colors"
+                          >
+                            {sendingTestEmail ? (
+                              <>
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                Sending...
+                              </>
+                            ) : (
+                              'Send Test Email'
+                            )}
+                          </button>
+                        </div>
+                        {testEmailStatus && (
+                          <div
+                            role={testEmailStatus.ok ? 'status' : 'alert'}
+                            className={`text-[11px] leading-snug ${
+                              testEmailStatus.ok
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-red-600 dark:text-red-400'
+                            }`}
+                          >
+                            {testEmailStatus.message}
+                          </div>
+                        )}
                       </dd>
                     </div>
 
@@ -603,12 +660,26 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
 
                     <div className="sm:col-span-2">
                       <dt className="text-slate-400">Data Storage</dt>
-                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300">
-                        {data.configuration.databaseMode === 'supabase_postgres'
-                          ? 'Supabase PostgreSQL (hosted)'
-                          : data.configuration.databaseMode === 'local_sqlite'
-                            ? 'Local SQLite — migrate to a hosted database before public launch'
-                            : data.configuration.databaseMode}
+                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300 space-y-1">
+                        <div>
+                          {data.configuration.databaseMode === 'supabase_postgres'
+                            ? 'Supabase PostgreSQL (hosted)'
+                            : data.configuration.databaseMode === 'local_sqlite'
+                              ? 'Local SQLite — migrate to a hosted database before public launch'
+                              : data.configuration.databaseMode}
+                        </div>
+                        {data.configuration.schemaReady === false && (
+                          <div
+                            role="alert"
+                            className="text-[11px] text-amber-700 dark:text-amber-400"
+                          >
+                            Database migration pending: apply{' '}
+                            <span className="font-mono-tabular">
+                              supabase/migrations/20261218_security_hardening.sql
+                            </span>{' '}
+                            in Supabase SQL Editor to enable metering and paywall functions.
+                          </div>
+                        )}
                       </dd>
                     </div>
                   </dl>
@@ -632,7 +703,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                         Require Institutional MFA
                       </span>
                       <span className="text-slate-500">
-                        Enforce 6-digit verification challenge for institutional access
+                        Enforce 6-digit verification challenge for institutional access. Send a test email first to confirm delivery before enforcing.
                       </span>
                     </span>
                     <input
@@ -689,25 +760,16 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                     />
                   </label>
 
-                  <div className="pt-2 space-y-1.5">
-                    <label className="block text-slate-500">
-                      Data Residency Policy
-                    </label>
-                    <select
-                      value={data.policy.defaultDataResidency}
-                      onChange={(e) =>
-                        handleUpdatePolicy({
-                          defaultDataResidency: e.target.value,
-                        })
-                      }
-                      className="w-full rounded-md bg-slate-100/70 dark:bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
-                    >
-                      {RESIDENCY_OPTIONS.map((opt) => (
-                        <option key={opt} value={opt}>
-                          {opt}
-                        </option>
-                      ))}
-                    </select>
+                  <div className="pt-2 space-y-1">
+                    <div className="font-medium text-slate-900 dark:text-slate-100">
+                      Data Residency
+                    </div>
+                    <div className="text-xs text-slate-700 dark:text-slate-300">
+                      {data.policy.defaultDataResidency}
+                    </div>
+                    <p className="text-[11px] text-slate-500 leading-snug">
+                      Managed by your Supabase and Cloud Run deployment region.
+                    </p>
                   </div>
                 </div>
               </section>

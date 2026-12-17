@@ -362,7 +362,7 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                     <Coins className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
                     {isAdmin
                       ? `${estimate.levelLabel} · Admin Exempt`
-                      : `${estimate.levelLabel} · ${estimate.min}–${estimate.max} tokens`}
+                      : `${estimate.min}–${estimate.max} tokens (metered by server work; ${estimate.reserve} reserved)`}
                   </span>
                 </div>
 
@@ -546,7 +546,7 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-400 dark:text-slate-500">Scholarly</div>
+                  <div className="text-xs text-slate-400 dark:text-slate-500">Indexed Scholarly</div>
                   <div className="text-xl font-semibold font-mono-tabular">
                     {activeDossier.qualityMetrics.peerReviewedCount}
                   </div>
@@ -558,7 +558,7 @@ export const CommandCentreView: React.FC<CommandCentreViewProps> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-400 dark:text-slate-500">Audited Claims</div>
+                  <div className="text-xs text-slate-400 dark:text-slate-500">Extracted Claims</div>
                   <div className="text-xl font-semibold font-mono-tabular">
                     {activeDossier.claims.length}
                   </div>

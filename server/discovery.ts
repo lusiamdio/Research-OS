@@ -396,7 +396,8 @@ export async function searchArxiv(
 
 export async function searchPolicyWebGrounding(
   query: string,
-  africaFirst = false
+  africaFirst = false,
+  onModelCall?: () => void
 ): Promise<{ sources: Omit<ResearchSource, 'id'>[]; briefingNotes: string }> {
   const retrievedAt = new Date().toISOString();
   try {
@@ -404,6 +405,7 @@ export async function searchPolicyWebGrounding(
     const scopeHint = africaFirst
       ? 'Prioritise authoritative African institutional sources (African Union, AfDB, UNECA, World Bank Africa, national statistical offices, peer-reviewed regional studies) alongside global benchmarks.'
       : 'Prioritise authoritative institutional reports, policy publications, World Bank, UN, OECD, and verified peer-reviewed summaries.';
+    onModelCall?.();
     const response = await withRetry(() =>
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -427,13 +429,13 @@ export async function searchPolicyWebGrounding(
       sources.push({
         title,
         language: 'en',
-        authors: ['Institutional / Web Source'],
-        year: new Date().getFullYear(),
-        venue: 'Verified Web Grounding',
+        authors: [],
+        year: null,
+        venue: 'Web Search Result (Grounding)',
         url: web.uri,
         abstract:
-          'Retrieved via live Google Search Grounding during autonomous discovery. Inspect URL for full institutional publication.',
-        openAccess: true,
+          'Retrieved via live Google Search Grounding during autonomous discovery. Inspect the source URL for publication metadata.',
+        openAccess: undefined,
         origin: 'web_grounding',
         retrievedAt,
         relevanceScore: africaFirst && isAfricanContext ? 86 : 74,
@@ -451,7 +453,8 @@ export async function searchPolicyWebGrounding(
 }
 
 export async function translateMultilingualBatch(
-  sources: Omit<ResearchSource, 'id'>[]
+  sources: Omit<ResearchSource, 'id'>[],
+  onModelCall?: () => void
 ): Promise<Omit<ResearchSource, 'id'>[]> {
   const nonEnglish = sources.filter(
     (s) => s.language && s.language !== 'en'
@@ -467,6 +470,7 @@ export async function translateMultilingualBatch(
       abstract: s.abstract.slice(0, 500),
     }));
 
+    onModelCall?.();
     const resp = await withRetry(() =>
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -528,11 +532,13 @@ export async function translateMultilingualBatch(
 
 export async function generateMultilingualQueries(
   query: string,
-  languages: Array<'fr' | 'pt' | 'ar'>
+  languages: Array<'fr' | 'pt' | 'ar'>,
+  onModelCall?: () => void
 ): Promise<Record<string, string>> {
   if (languages.length === 0) return {};
   try {
     const ai = getGeminiClient();
+    onModelCall?.();
     const resp = await withRetry(() =>
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -597,10 +603,14 @@ export async function federatedDiscover(options: {
   multilingual?: boolean;
   languages?: Array<'en' | 'fr' | 'pt' | 'ar'>;
   maxResults?: number;
+  onModelCall?: () => void;
 }): Promise<{
   sources: ResearchSource[];
   briefingNotes: string;
   translatedQueries?: Record<string, string>;
+  modelCalls: number;
+  webGroundingUsed: boolean;
+  multilingualUsed: boolean;
 }> {
   const {
     queries,
@@ -612,7 +622,18 @@ export async function federatedDiscover(options: {
     multilingual = false,
     languages = ['en', 'fr', 'pt', 'ar'],
     maxResults = 18,
+    onModelCall,
   } = options;
+
+  let modelCalls = 0;
+  let webGroundingUsed = false;
+  let multilingualUsed = false;
+  const recordCall = (kind?: 'web' | 'ml') => {
+    modelCalls += 1;
+    if (kind === 'web') webGroundingUsed = true;
+    if (kind === 'ml') multilingualUsed = true;
+    onModelCall?.();
+  };
 
   const primaryQuery = queries[0] || '';
   const secondaryQuery = queries[1] || primaryQuery;
@@ -623,7 +644,9 @@ export async function federatedDiscover(options: {
 
   const translatedQueries =
     nonEnLangs.length > 0
-      ? await generateMultilingualQueries(primaryQuery, nonEnLangs)
+      ? await generateMultilingualQueries(primaryQuery, nonEnLangs, () =>
+          recordCall('ml')
+        )
       : {};
 
   const tasks: Promise<Omit<ResearchSource, 'id'>[]>[] = [];
@@ -647,7 +670,7 @@ export async function federatedDiscover(options: {
   }
 
   const webPromise = includeWebGrounding
-    ? searchPolicyWebGrounding(primaryQuery, africaFirst)
+    ? searchPolicyWebGrounding(primaryQuery, africaFirst, () => recordCall('web'))
     : Promise.resolve({ sources: [], briefingNotes: '' });
 
   const [academicBatches, webResult] = await Promise.all([
@@ -657,7 +680,7 @@ export async function federatedDiscover(options: {
 
   let combined = [...academicBatches.flat(), ...webResult.sources];
   if (nonEnLangs.length > 0) {
-    combined = await translateMultilingualBatch(combined);
+    combined = await translateMultilingualBatch(combined, () => recordCall('ml'));
   }
 
   const ranked = deduplicateAndRankSources(combined, maxResults);
@@ -665,5 +688,8 @@ export async function federatedDiscover(options: {
     sources: ranked,
     briefingNotes: webResult.briefingNotes,
     translatedQueries,
+    modelCalls,
+    webGroundingUsed,
+    multilingualUsed,
   };
 }

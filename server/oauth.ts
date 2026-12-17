@@ -1,24 +1,13 @@
 import crypto from 'node:crypto';
+import { consumeOAuthStateAtomic, insertOAuthState } from './db.ts';
 
 export const ORCID_AUTHORIZE_URL = 'https://orcid.org/oauth/authorize';
 export const ORCID_TOKEN_URL = 'https://orcid.org/oauth/token';
 const STATE_TTL_MS = 10 * 60 * 1000;
-const MAX_PENDING_STATES = 1000;
 const TOKEN_TIMEOUT_MS = 10_000;
 
 export const ORCID_STATE_COOKIE_NAME = 'oauth_state_nonce';
 export const ORCID_CALLBACK_PATH = '/auth/orcid/callback';
-
-interface PendingOAuthState {
-  nonceHash: string;
-  redirectUri: string;
-  expiresAt: number;
-}
-
-const globalStore = globalThis as typeof globalThis & {
-  __silaciaOrcidStates?: Map<string, PendingOAuthState>;
-};
-const pendingStates = (globalStore.__silaciaOrcidStates ??= new Map());
 
 function getOrcidClientId(): string {
   return (process.env.ORCID_CLIENT_ID || '').trim();
@@ -43,37 +32,39 @@ function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-export function createOrcidOAuthState(redirectUri: string): {
+export async function createOrcidOAuthState(params: {
+  redirectUri: string;
+  mode?: 'login' | 'link';
+  userId?: string | null;
+}): Promise<{
   state: string;
   nonce: string;
-} {
-  const now = Date.now();
-  for (const [key, entry] of pendingStates.entries()) {
-    if (entry.expiresAt <= now) pendingStates.delete(key);
-  }
-  while (pendingStates.size >= MAX_PENDING_STATES) {
-    const oldest = pendingStates.keys().next().value;
-    if (!oldest) break;
-    pendingStates.delete(oldest);
-  }
+}> {
   const state = crypto.randomBytes(32).toString('hex');
   const nonce = crypto.randomBytes(32).toString('hex');
-  pendingStates.set(state, {
+  await insertOAuthState({
+    state,
+    provider: 'orcid',
+    mode: params.mode === 'link' ? 'link' : 'login',
+    userId: params.mode === 'link' ? params.userId || null : null,
     nonceHash: sha256Hex(nonce),
-    redirectUri,
-    expiresAt: now + STATE_TTL_MS,
+    codeVerifier: null,
+    redirectUri: params.redirectUri,
+    expiresAt: Date.now() + STATE_TTL_MS,
   });
   return { state, nonce };
 }
 
-export function consumeOrcidOAuthState(
+export async function consumeOrcidOAuthState(
   incomingState: string | undefined,
   cookieNonce: string | undefined
-): { valid: true; redirectUri: string } | { valid: false } {
+): Promise<
+  | { valid: true; redirectUri: string; mode: 'login' | 'link'; userId: string | null }
+  | { valid: false }
+> {
   if (!incomingState || !cookieNonce) return { valid: false };
-  const entry = pendingStates.get(incomingState);
+  const entry = await consumeOAuthStateAtomic(incomingState, 'orcid');
   if (!entry) return { valid: false };
-  pendingStates.delete(incomingState);
   if (entry.expiresAt <= Date.now()) return { valid: false };
 
   const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');
@@ -84,7 +75,12 @@ export function consumeOrcidOAuthState(
   ) {
     return { valid: false };
   }
-  return { valid: true, redirectUri: entry.redirectUri };
+  return {
+    valid: true,
+    redirectUri: entry.redirectUri,
+    mode: entry.mode === 'link' ? 'link' : 'login',
+    userId: entry.userId,
+  };
 }
 
 export function buildOrcidAuthorizeUrl(params: {
@@ -162,7 +158,8 @@ export async function exchangeOrcidCode(params: {
 
 export function renderOAuthCallbackHtml(
   success: boolean,
-  errorMessage?: string
+  errorMessage?: string,
+  cspNonce?: string
 ): string {
   const payload = success
     ? { type: 'OAUTH_AUTH_SUCCESS' }
@@ -174,6 +171,10 @@ export function renderOAuthCallbackHtml(
   const statusText = success
     ? 'Authentication successful. This window should close automatically.'
     : 'Authentication failed. You may close this window and try again.';
+  const nonceAttr =
+    cspNonce && /^[A-Za-z0-9+/=_-]+$/.test(cspNonce)
+      ? ` nonce="${cspNonce}"`
+      : '';
 
   return `<!doctype html>
 <html lang="en">
@@ -183,7 +184,7 @@ export function renderOAuthCallbackHtml(
     <title>SILACIA Authentication</title>
   </head>
   <body>
-    <script>
+    <script${nonceAttr}>
       (function () {
         var msg = ${safeJson};
         if (window.opener) {

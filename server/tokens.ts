@@ -1,20 +1,23 @@
+import crypto from 'node:crypto';
 import type {
   AuthAccessTier,
-  ResearchDossier,
-  ResearchMethodology,
   TokenTransaction,
 } from '../src/types/research.ts';
 import {
-  chargeResearchTokensInDb,
   fulfillStripeOrderInDb,
   getUserById,
   insertStripeCheckoutOrder,
   listTokenTransactionsForUser,
   markStripeCheckoutOrderStatusIfPending,
+  reserveResearchTokensInDb,
+  settleResearchTokensInDb,
   type StripeCheckoutOrderRecord,
 } from './db.ts';
 
 import {
+  ENDPOINT_TOKEN_COSTS,
+  MAX_CONCURRENT_ADMIN_RUNS,
+  MAX_CONCURRENT_RESEARCH_RUNS,
   MAX_MILLIONS_PER_CHECKOUT,
   MAX_RESEARCH_TOKENS,
   MIN_RESEARCH_TOKENS,
@@ -22,10 +25,14 @@ import {
   USD_CENTS_PER_MILLION_TOKENS,
   WELCOME_FREE_TOKENS,
   calculateCompletedResearchTokenCost,
+  calculatePartialFailedResearchCost,
   estimateResearchTokenCost,
 } from '../src/utils/tokenPricing.ts';
 
 export {
+  ENDPOINT_TOKEN_COSTS,
+  MAX_CONCURRENT_ADMIN_RUNS,
+  MAX_CONCURRENT_RESEARCH_RUNS,
   MAX_MILLIONS_PER_CHECKOUT,
   MAX_RESEARCH_TOKENS,
   MIN_RESEARCH_TOKENS,
@@ -33,6 +40,7 @@ export {
   USD_CENTS_PER_MILLION_TOKENS,
   WELCOME_FREE_TOKENS,
   calculateCompletedResearchTokenCost,
+  calculatePartialFailedResearchCost,
   estimateResearchTokenCost,
 };
 
@@ -54,50 +62,143 @@ export async function getUserTokenWallet(userId: string): Promise<{
   };
 }
 
-export async function chargeCompletedResearchTokens(params: {
+export async function reserveTokensForRun(params: {
   userId: string;
   accessTier: AuthAccessTier;
-  methodology: ResearchMethodology;
-  africaFirst: boolean;
-  multilingual?: boolean;
-  dossier: ResearchDossier;
-}): Promise<{
-  exempt: boolean;
-  tokenCost: number;
-  levelLabel: string;
-  tokenBalance: number;
-}> {
-  const { cost, levelLabel } = calculateCompletedResearchTokenCost({
-    methodology: params.methodology,
-    africaFirst: params.africaFirst,
-    multilingual: params.multilingual,
-    dossier: params.dossier,
+  referenceId: string;
+}): Promise<
+  | { ok: true; reservationId: string; exempt: boolean; tokenBalance: number }
+  | {
+      ok: false;
+      reason: 'CONCURRENT_LIMIT' | 'INSUFFICIENT_TOKENS';
+      tokenBalance: number;
+      activeCount: number;
+    }
+> {
+  const reservationId = `res_run_${crypto.randomBytes(8).toString('hex')}`;
+  const isAdmin = params.accessTier === 'administrator';
+  const result = await reserveResearchTokensInDb({
+    reservationId,
+    userId: params.userId,
+    amount: isAdmin ? 0 : MAX_RESEARCH_TOKENS,
+    kind: 'research_run',
+    referenceId: params.referenceId,
+    maxConcurrent: isAdmin
+      ? MAX_CONCURRENT_ADMIN_RUNS
+      : MAX_CONCURRENT_RESEARCH_RUNS,
+    ttlSeconds: 15 * 60,
   });
-
-  if (params.accessTier === 'administrator') {
+  if (!result.ok) {
     return {
-      exempt: true,
-      tokenCost: 0,
-      levelLabel,
-      tokenBalance: 0,
+      ok: false,
+      reason:
+        result.reason === 'CONCURRENT_LIMIT'
+          ? 'CONCURRENT_LIMIT'
+          : 'INSUFFICIENT_TOKENS',
+      tokenBalance: result.tokenBalance,
+      activeCount: result.activeCount,
     };
   }
-
-  const description = `${levelLabel}: "${params.dossier.question.slice(0, 80)}${
-    params.dossier.question.length > 80 ? '...' : ''
-  }"`;
-
-  const result = await chargeResearchTokensInDb({
-    userId: params.userId,
-    cost,
-    referenceId: params.dossier.id,
-    description,
-  });
-
   return {
+    ok: true,
+    reservationId,
+    exempt: result.exempt,
+    tokenBalance: result.tokenBalance,
+  };
+}
+
+export async function settleTokensForRun(params: {
+  reservationId: string;
+  actualCost: number;
+  referenceId: string;
+  description: string;
+}): Promise<{
+  settled: boolean;
+  exempt: boolean;
+  tokenCost: number;
+  tokenBalance: number;
+}> {
+  const result = await settleResearchTokensInDb({
+    reservationId: params.reservationId,
+    actualCost: Math.max(0, Math.min(MAX_RESEARCH_TOKENS, Math.round(params.actualCost))),
+    referenceId: params.referenceId,
+    description: params.description,
+  });
+  return {
+    settled: result.settled,
     exempt: result.exempt,
     tokenCost: result.tokenCost,
-    levelLabel,
+    tokenBalance: result.tokenBalance,
+  };
+}
+
+export async function reserveEndpointTokens(params: {
+  userId: string;
+  accessTier: AuthAccessTier;
+  amount: number;
+  kind: string;
+  referenceId: string;
+  maxConcurrent?: number;
+}): Promise<
+  | { ok: true; reservationId: string; exempt: boolean; tokenBalance: number }
+  | {
+      ok: false;
+      reason: 'CONCURRENT_LIMIT' | 'INSUFFICIENT_TOKENS';
+      tokenBalance: number;
+      activeCount: number;
+    }
+> {
+  const reservationId = `res_api_${crypto.randomBytes(8).toString('hex')}`;
+  const isAdmin = params.accessTier === 'administrator';
+  const result = await reserveResearchTokensInDb({
+    reservationId,
+    userId: params.userId,
+    amount: isAdmin ? 0 : Math.max(0, Math.round(params.amount)),
+    kind: params.kind,
+    referenceId: params.referenceId,
+    maxConcurrent: isAdmin ? 10 : Math.max(1, params.maxConcurrent ?? 4),
+    ttlSeconds: 5 * 60,
+  });
+  if (!result.ok) {
+    return {
+      ok: false,
+      reason:
+        result.reason === 'CONCURRENT_LIMIT'
+          ? 'CONCURRENT_LIMIT'
+          : 'INSUFFICIENT_TOKENS',
+      tokenBalance: result.tokenBalance,
+      activeCount: result.activeCount,
+    };
+  }
+  return {
+    ok: true,
+    reservationId,
+    exempt: result.exempt,
+    tokenBalance: result.tokenBalance,
+  };
+}
+
+export async function settleEndpointTokens(params: {
+  reservationId: string;
+  actualCost: number;
+  referenceId: string;
+  description: string;
+}): Promise<{
+  settled: boolean;
+  exempt: boolean;
+  tokenCost: number;
+  tokenBalance: number;
+}> {
+  const result = await settleResearchTokensInDb({
+    reservationId: params.reservationId,
+    actualCost: Math.max(0, Math.round(params.actualCost)),
+    referenceId: params.referenceId,
+    description: params.description,
+  });
+  return {
+    settled: result.settled,
+    exempt: result.exempt,
+    tokenCost: result.tokenCost,
     tokenBalance: result.tokenBalance,
   };
 }

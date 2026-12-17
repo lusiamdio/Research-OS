@@ -17,11 +17,24 @@ import type {
 
 export type DatabaseMode = 'supabase_postgres' | 'local_sqlite';
 
+export const DEFAULT_DATA_RESIDENCY =
+  'Single-region (configured in Supabase & Cloud Run)';
+
+export const MAX_DOSSIERS = 30;
+export const MAX_DOCUMENTS = 50;
+export const MAX_DATASETS = 20;
+export const MAX_DOSSIER_BYTES = 2_000_000;
+export const MAX_DOCUMENT_BYTES = 1_500_000;
+export const MAX_DATASET_BYTES = 1_500_000;
+export const MAX_TOTAL_WORKSPACE_BYTES = 10_000_000;
+export const MAX_DOCUMENT_RAW_TEXT_CHARS = 500_000;
+
 export interface StoredUserRecord {
   profile: UserProfile;
   passwordSalt: string;
   passwordHash: string;
   oryIdentityId?: string | null;
+  tokenVersion: number;
 }
 
 export interface AdminPolicySettings {
@@ -153,11 +166,6 @@ export function isSupabaseConfigured(): boolean {
   return readSupabaseConfig() !== null;
 }
 
-export function isSupabaseAnonConfigured(): boolean {
-  const anonKey = (process.env.SUPABASE_ANON_KEY || '').trim();
-  return isSupabaseConfigured() && anonKey.length >= 20 && !/^MY_/i.test(anonKey);
-}
-
 export function getDatabaseMode(): DatabaseMode {
   return isSupabaseConfigured() ? 'supabase_postgres' : 'local_sqlite';
 }
@@ -185,10 +193,10 @@ function getSupabaseClient(): SupabaseClient | null {
 // --- Lazy Local SQLite Fallback (Used Only When Supabase Env Vars Are Unset) ---
 
 const DEFAULT_POLICY: AdminPolicySettings = {
-  requireInstitutionalMfa: true,
+  requireInstitutionalMfa: false,
   allowSelfRegistration: true,
   enforceOrcidForPublish: false,
-  defaultDataResidency: 'Africa & EU Sovereign Isolation',
+  defaultDataResidency: DEFAULT_DATA_RESIDENCY,
   adminClaimed: false,
   claimedAdminEmail: null,
 };
@@ -233,13 +241,39 @@ const DEFAULT_INSTITUTIONS: InstitutionSsoDirectory[] = [
 ];
 
 let sqliteInstance: DatabaseSync | null = null;
+let sqliteInstancePath: string | null = null;
+
+export function resetSqliteForTests(): void {
+  if (sqliteInstance) {
+    try {
+      sqliteInstance.close();
+    } catch {
+      // ignore close error
+    }
+    sqliteInstance = null;
+    sqliteInstancePath = null;
+  }
+}
 
 function getSqliteDb(): DatabaseSync {
-  if (sqliteInstance) return sqliteInstance;
+  const customPath = (process.env.SILACIA_SQLITE_PATH || '').trim();
+  const dbPath = customPath
+    ? path.resolve(customPath)
+    : path.join(path.resolve(process.cwd(), 'data'), 'research_os.db');
 
-  const dataDir = path.resolve(process.cwd(), 'data');
-  fs.mkdirSync(dataDir, { recursive: true });
-  const dbPath = path.join(dataDir, 'research_os.db');
+  if (sqliteInstance && sqliteInstancePath === dbPath) {
+    return sqliteInstance;
+  }
+  if (sqliteInstance) {
+    try {
+      sqliteInstance.close();
+    } catch {
+      // ignore close error
+    }
+    sqliteInstance = null;
+  }
+
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
 
   db.exec(`
@@ -261,6 +295,7 @@ function getSqliteDb(): DatabaseSync {
       onboarding_completed INTEGER NOT NULL DEFAULT 0,
       sso_provider TEXT,
       ory_identity_id TEXT,
+      token_version INTEGER NOT NULL DEFAULT 1,
       token_balance INTEGER NOT NULL DEFAULT 0,
       welcome_bonus_granted INTEGER NOT NULL DEFAULT 0,
       password_salt TEXT NOT NULL,
@@ -283,6 +318,19 @@ function getSqliteDb(): DatabaseSync {
     );
 
     CREATE INDEX IF NOT EXISTS idx_token_tx_user ON token_transactions(user_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS token_reservations (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      amount INTEGER NOT NULL CHECK (amount >= 0),
+      kind TEXT NOT NULL,
+      reference_id TEXT,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_token_reservations_user ON token_reservations(user_id, expires_at);
 
     CREATE TABLE IF NOT EXISTS stripe_checkout_orders (
       stripe_session_id TEXT PRIMARY KEY,
@@ -314,9 +362,30 @@ function getSqliteDb(): DatabaseSync {
       attempts INTEGER NOT NULL DEFAULT 0
     );
 
+    CREATE TABLE IF NOT EXISTS oauth_states (
+      state TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'login',
+      user_id TEXT,
+      nonce_hash TEXT NOT NULL,
+      code_verifier TEXT,
+      redirect_uri TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states(expires_at);
+
+    CREATE TABLE IF NOT EXISTS rate_limits (
+      bucket_key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL,
+      reset_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS admin_policy (
       id INTEGER PRIMARY KEY CHECK (id = 1),
-      require_institutional_mfa INTEGER NOT NULL DEFAULT 1,
+      require_institutional_mfa INTEGER NOT NULL DEFAULT 0,
       allow_self_registration INTEGER NOT NULL DEFAULT 1,
       enforce_orcid_for_publish INTEGER NOT NULL DEFAULT 0,
       default_data_residency TEXT NOT NULL,
@@ -377,7 +446,7 @@ function getSqliteDb(): DatabaseSync {
       default_data_residency,
       admin_claimed,
       claimed_admin_email
-    ) VALUES (1, 1, 1, 0, ?, 0, NULL)`
+    ) VALUES (1, 0, 1, 0, ?, 0, NULL)`
   ).run(DEFAULT_POLICY.defaultDataResidency);
 
   const seedInstitutionStmt = db.prepare(
@@ -410,8 +479,14 @@ function getSqliteDb(): DatabaseSync {
   if (!userColNames.has('ory_identity_id')) {
     db.exec('ALTER TABLE users ADD COLUMN ory_identity_id TEXT');
   }
+  if (!userColNames.has('token_version')) {
+    db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1');
+  }
   db.exec(
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ory_identity_id ON users(ory_identity_id) WHERE ory_identity_id IS NOT NULL'
+  );
+  db.exec(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_orcid_id ON users(UPPER(orcid_id)) WHERE orcid_id IS NOT NULL'
   );
 
   const challengeCols = db
@@ -461,6 +536,7 @@ function getSqliteDb(): DatabaseSync {
   }
 
   sqliteInstance = db;
+  sqliteInstancePath = dbPath;
   return db;
 }
 
@@ -481,6 +557,7 @@ interface SqliteUserRow {
   onboarding_completed: number;
   sso_provider: string | null;
   ory_identity_id?: string | null;
+  token_version?: number;
   token_balance: number;
   welcome_bonus_granted: number;
   password_salt: string;
@@ -504,6 +581,7 @@ interface SupabaseUserRow {
   onboarding_completed: boolean;
   sso_provider: string | null;
   ory_identity_id?: string | null;
+  token_version?: number | string | null;
   token_balance: number | string;
   welcome_bonus_granted: boolean;
   password_salt: string | null;
@@ -545,6 +623,7 @@ function mapSqliteUserRow(row: SqliteUserRow): StoredUserRecord {
     passwordSalt: row.password_salt || '',
     passwordHash: row.password_hash || '',
     oryIdentityId: row.ory_identity_id || null,
+    tokenVersion: Number(row.token_version ?? 1),
   };
 }
 
@@ -577,6 +656,7 @@ function mapSupabaseUserRow(row: SupabaseUserRow): StoredUserRecord {
     passwordSalt: row.password_salt || '',
     passwordHash: row.password_hash || '',
     oryIdentityId: row.ory_identity_id || null,
+    tokenVersion: Number(row.token_version ?? 1),
   };
 }
 
@@ -678,17 +758,17 @@ export async function getUserByEmail(
   return row ? mapSqliteUserRow(row) : null;
 }
 
-export async function getUserByVerifiedOrcid(
+export async function getUserByOrcidId(
   orcidId: string
 ): Promise<StoredUserRecord | null> {
   const cleaned = orcidId.trim().toUpperCase();
+  if (!cleaned) return null;
   const sb = getSupabaseClient();
   if (sb) {
     const { data, error } = await sb
       .from('users')
       .select('*')
-      .eq('orcid_id', cleaned)
-      .eq('sso_provider', 'orcid')
+      .ilike('orcid_id', cleaned)
       .limit(1)
       .maybeSingle();
     if (error) throw toDbError(error);
@@ -696,11 +776,15 @@ export async function getUserByVerifiedOrcid(
   }
 
   const row = getSqliteDb()
-    .prepare(
-      `SELECT * FROM users WHERE UPPER(orcid_id) = ? AND sso_provider = 'orcid' LIMIT 1`
-    )
+    .prepare(`SELECT * FROM users WHERE UPPER(orcid_id) = ? LIMIT 1`)
     .get(cleaned) as SqliteUserRow | undefined;
   return row ? mapSqliteUserRow(row) : null;
+}
+
+export async function getUserByVerifiedOrcid(
+  orcidId: string
+): Promise<StoredUserRecord | null> {
+  return getUserByOrcidId(orcidId);
 }
 
 export async function getUserByOryIdentityId(
@@ -765,6 +849,7 @@ export async function insertUser(record: StoredUserRecord): Promise<void> {
       onboarding_completed: Boolean(p.onboardingCompleted),
       sso_provider: p.ssoProvider || 'credentials',
       ory_identity_id: normalizedOryId,
+      token_version: Number(record.tokenVersion ?? 1),
       token_balance: Number(p.tokenBalance ?? 0),
       welcome_bonus_granted: Boolean(p.welcomeBonusGranted),
       password_salt: record.passwordSalt || null,
@@ -781,10 +866,10 @@ export async function insertUser(record: StoredUserRecord): Promise<void> {
       `INSERT INTO users (
         id, email, full_name, country, organisation, role, access_tier,
         interests_json, orcid_id, orcid_verified_name, mfa_enabled,
-        onboarding_completed, sso_provider, ory_identity_id, token_balance,
-        welcome_bonus_granted, password_salt, password_hash, created_at,
-        last_login_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        onboarding_completed, sso_provider, ory_identity_id, token_version,
+        token_balance, welcome_bonus_granted, password_salt, password_hash,
+        created_at, last_login_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       p.id,
@@ -801,6 +886,7 @@ export async function insertUser(record: StoredUserRecord): Promise<void> {
       p.onboardingCompleted ? 1 : 0,
       p.ssoProvider || 'credentials',
       normalizedOryId,
+      Number(record.tokenVersion ?? 1),
       Number(p.tokenBalance ?? 0),
       p.welcomeBonusGranted ? 1 : 0,
       record.passwordSalt,
@@ -814,6 +900,7 @@ export async function updateUserRecord(record: StoredUserRecord): Promise<void> 
   const p = record.profile;
   const normalizedOrcid = p.orcidId ? p.orcidId.trim().toUpperCase() : null;
   const normalizedOryId = record.oryIdentityId?.trim() || null;
+  const tokenVersion = Number(record.tokenVersion ?? 1);
   const sb = getSupabaseClient();
   if (sb) {
     // Intentionally excludes token_balance and welcome_bonus_granted so
@@ -833,6 +920,7 @@ export async function updateUserRecord(record: StoredUserRecord): Promise<void> 
         onboarding_completed: Boolean(p.onboardingCompleted),
         sso_provider: p.ssoProvider || 'credentials',
         ory_identity_id: normalizedOryId,
+        token_version: tokenVersion,
         password_salt: record.passwordSalt || null,
         password_hash: record.passwordHash || null,
         last_login_at: p.lastLoginAt,
@@ -857,6 +945,7 @@ export async function updateUserRecord(record: StoredUserRecord): Promise<void> 
         onboarding_completed = ?,
         sso_provider = ?,
         ory_identity_id = ?,
+        token_version = ?,
         password_salt = ?,
         password_hash = ?,
         last_login_at = ?
@@ -875,6 +964,7 @@ export async function updateUserRecord(record: StoredUserRecord): Promise<void> 
       p.onboardingCompleted ? 1 : 0,
       p.ssoProvider || 'credentials',
       normalizedOryId,
+      tokenVersion,
       record.passwordSalt,
       record.passwordHash,
       p.lastLoginAt,
@@ -885,19 +975,48 @@ export async function updateUserRecord(record: StoredUserRecord): Promise<void> 
 export async function deleteUserById(userId: string): Promise<boolean> {
   const sb = getSupabaseClient();
   if (sb) {
-    const { data, error } = await sb
-      .from('users')
-      .delete()
-      .eq('id', userId)
-      .select('id');
+    const { data, error } = await sb.rpc('delete_user_account_tx', {
+      p_user_id: userId,
+    });
     if (error) throw toDbError(error);
-    return Array.isArray(data) && data.length > 0;
+    return Boolean(data);
   }
 
-  const res = getSqliteDb()
-    .prepare('DELETE FROM users WHERE id = ?')
-    .run(userId);
-  return Number(res.changes) > 0;
+  const db = getSqliteDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const existing = db
+      .prepare('SELECT email FROM users WHERE id = ?')
+      .get(userId) as { email: string } | undefined;
+    if (!existing) {
+      db.exec('ROLLBACK');
+      return false;
+    }
+    const suffix = `:${userId}`;
+    db.prepare('DELETE FROM token_reservations WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM oauth_states WHERE user_id = ?').run(userId);
+    db.prepare(
+      'DELETE FROM rate_limits WHERE substr(bucket_key, length(bucket_key) - ? + 1) = ?'
+    ).run(suffix.length, suffix);
+    db.prepare(
+      'DELETE FROM auth_challenges WHERE user_ref = ? OR LOWER(user_ref) = LOWER(?)'
+    ).run(userId, existing.email);
+    db.prepare('DELETE FROM token_transactions WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM stripe_checkout_orders WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM dossiers WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM library_documents WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM datasets WHERE user_id = ?').run(userId);
+    const res = db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+    db.exec('COMMIT');
+    return Number(res.changes) > 0;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
 }
 
 // --- Revoked Session Tokens & Auth Challenges ---
@@ -1085,6 +1204,211 @@ export async function deleteAuthChallenge(id: string): Promise<void> {
   getSqliteDb().prepare('DELETE FROM auth_challenges WHERE id = ?').run(id);
 }
 
+// --- Persistent OAuth States & Distributed Rate Limits ---
+
+export interface OAuthStateRecord {
+  state: string;
+  provider: 'orcid' | 'ory';
+  mode: 'login' | 'link';
+  userId: string | null;
+  nonceHash: string;
+  codeVerifier: string | null;
+  redirectUri: string;
+  expiresAt: number;
+}
+
+export async function insertOAuthState(record: OAuthStateRecord): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const sb = getSupabaseClient();
+  if (sb) {
+    await sb.from('oauth_states').delete().lt('expires_at', nowIso);
+    const { error } = await sb.from('oauth_states').insert({
+      state: record.state,
+      provider: record.provider,
+      mode: record.mode,
+      user_id: record.userId,
+      nonce_hash: record.nonceHash,
+      code_verifier: record.codeVerifier,
+      redirect_uri: record.redirectUri,
+      expires_at: new Date(record.expiresAt).toISOString(),
+      created_at: nowIso,
+    });
+    if (error) throw toDbError(error);
+    return;
+  }
+
+  const db = getSqliteDb();
+  db.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').run(Date.now());
+  db.prepare(
+    `INSERT INTO oauth_states (
+      state, provider, mode, user_id, nonce_hash, code_verifier, redirect_uri, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    record.state,
+    record.provider,
+    record.mode,
+    record.userId,
+    record.nonceHash,
+    record.codeVerifier,
+    record.redirectUri,
+    record.expiresAt,
+    nowIso
+  );
+}
+
+export async function consumeOAuthStateAtomic(
+  state: string,
+  provider: 'orcid' | 'ory'
+): Promise<OAuthStateRecord | null> {
+  const sb = getSupabaseClient();
+  if (sb) {
+    const { data, error } = await sb
+      .from('oauth_states')
+      .delete()
+      .eq('state', state)
+      .eq('provider', provider)
+      .select('state, provider, mode, user_id, nonce_hash, code_verifier, redirect_uri, expires_at')
+      .maybeSingle();
+    if (error) throw toDbError(error);
+    if (!data) return null;
+    const row = data as {
+      state: string;
+      provider: 'orcid' | 'ory';
+      mode: 'login' | 'link';
+      user_id: string | null;
+      nonce_hash: string;
+      code_verifier: string | null;
+      redirect_uri: string;
+      expires_at: string;
+    };
+    const parsedMs = Date.parse(row.expires_at);
+    return {
+      state: row.state,
+      provider: row.provider,
+      mode: row.mode === 'link' ? 'link' : 'login',
+      userId: row.user_id ?? null,
+      nonceHash: row.nonce_hash,
+      codeVerifier: row.code_verifier ?? null,
+      redirectUri: row.redirect_uri,
+      expiresAt: Number.isFinite(parsedMs) ? parsedMs : 0,
+    };
+  }
+
+  const db = getSqliteDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = db
+      .prepare(
+        `SELECT state, provider, mode, user_id, nonce_hash, code_verifier, redirect_uri, expires_at
+           FROM oauth_states
+          WHERE state = ? AND provider = ?`
+      )
+      .get(state, provider) as
+      | {
+          state: string;
+          provider: 'orcid' | 'ory';
+          mode: 'login' | 'link';
+          user_id: string | null;
+          nonce_hash: string;
+          code_verifier: string | null;
+          redirect_uri: string;
+          expires_at: number;
+        }
+      | undefined;
+    if (!row) {
+      db.exec('COMMIT');
+      return null;
+    }
+    db.prepare('DELETE FROM oauth_states WHERE state = ?').run(state);
+    db.exec('COMMIT');
+    return {
+      state: row.state,
+      provider: row.provider,
+      mode: row.mode === 'link' ? 'link' : 'login',
+      userId: row.user_id ?? null,
+      nonceHash: row.nonce_hash,
+      codeVerifier: row.code_verifier ?? null,
+      redirectUri: row.redirect_uri,
+      expiresAt: Number(row.expires_at ?? 0),
+    };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export async function checkRateLimitInDb(params: {
+  key: string;
+  limit: number;
+  windowMs: number;
+}): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const safeLimit = Math.max(1, Math.trunc(params.limit));
+  const safeWindow = Math.max(1000, Math.trunc(params.windowMs));
+  const sb = getSupabaseClient();
+  if (sb) {
+    const { data, error } = await sb.rpc('check_rate_limit', {
+      p_bucket_key: params.key,
+      p_limit: safeLimit,
+      p_window_ms: safeWindow,
+    });
+    if (error) throw toDbError(error);
+    const row = (Array.isArray(data) ? data[0] : data) as
+      | { allowed: boolean; retry_after_sec: number | string }
+      | undefined;
+    if (!row) {
+      throw new DatabaseError('Rate limit check returned no result.');
+    }
+    return {
+      allowed: Boolean(row.allowed),
+      retryAfterSec: Number(row.retry_after_sec ?? 0),
+    };
+  }
+
+  const db = getSqliteDb();
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (Math.random() < 0.02) {
+      db.prepare('DELETE FROM rate_limits WHERE reset_at <= ?').run(now);
+    }
+    const existing = db
+      .prepare('SELECT count, reset_at FROM rate_limits WHERE bucket_key = ?')
+      .get(params.key) as { count: number; reset_at: number } | undefined;
+    if (!existing || existing.reset_at <= now) {
+      db.prepare(
+        `INSERT INTO rate_limits (bucket_key, count, reset_at)
+         VALUES (?, 1, ?)
+         ON CONFLICT(bucket_key) DO UPDATE SET count = 1, reset_at = excluded.reset_at`
+      ).run(params.key, now + safeWindow);
+      db.exec('COMMIT');
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    if (existing.count >= safeLimit) {
+      db.exec('COMMIT');
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((existing.reset_at - now) / 1000)),
+      };
+    }
+    db.prepare('UPDATE rate_limits SET count = count + 1 WHERE bucket_key = ?').run(
+      params.key
+    );
+    db.exec('COMMIT');
+    return { allowed: true, retryAfterSec: 0 };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
 // --- Governance Policy ---
 
 export async function getAdminPolicy(): Promise<AdminPolicySettings> {
@@ -1148,54 +1472,6 @@ export async function getAdminPolicy(): Promise<AdminPolicySettings> {
     adminClaimed: Boolean(row.admin_claimed),
     claimedAdminEmail: row.claimed_admin_email,
   };
-}
-
-export async function tryClaimInitialAdminPolicy(email: string): Promise<boolean> {
-  const normalized = email.trim().toLowerCase();
-  const sb = getSupabaseClient();
-  if (sb) {
-    const { data, error } = await sb
-      .from('admin_policy')
-      .update({ admin_claimed: true, claimed_admin_email: normalized })
-      .eq('id', 1)
-      .eq('admin_claimed', false)
-      .select('id');
-    if (error) throw toDbError(error);
-    return Array.isArray(data) && data.length === 1;
-  }
-
-  const res = getSqliteDb()
-    .prepare(
-      `UPDATE admin_policy
-       SET admin_claimed = 1, claimed_admin_email = ?
-       WHERE id = 1 AND admin_claimed = 0`
-    )
-    .run(normalized);
-  return Number(res.changes) === 1;
-}
-
-export async function releaseInitialAdminPolicyClaim(
-  email: string
-): Promise<void> {
-  const normalized = email.trim().toLowerCase();
-  const sb = getSupabaseClient();
-  if (sb) {
-    const { error } = await sb
-      .from('admin_policy')
-      .update({ admin_claimed: false, claimed_admin_email: null })
-      .eq('id', 1)
-      .eq('claimed_admin_email', normalized);
-    if (error) throw toDbError(error);
-    return;
-  }
-
-  getSqliteDb()
-    .prepare(
-      `UPDATE admin_policy
-       SET admin_claimed = 0, claimed_admin_email = NULL
-       WHERE id = 1 AND claimed_admin_email = ?`
-    )
-    .run(normalized);
 }
 
 export async function saveAdminPolicy(
@@ -1284,7 +1560,115 @@ export async function saveAdminPolicy(
   return next;
 }
 
-// --- Workspace Persistence (Strictly Scoped by User Ownership) ---
+// --- Workspace Persistence & Quotas (Strictly Scoped by User Ownership) ---
+
+export async function checkWorkspaceQuota(params: {
+  userId: string;
+  kind: 'dossier' | 'document' | 'dataset';
+  itemId: string;
+  itemBytes: number;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const maxItemBytes =
+    params.kind === 'dossier'
+      ? MAX_DOSSIER_BYTES
+      : params.kind === 'document'
+        ? MAX_DOCUMENT_BYTES
+        : MAX_DATASET_BYTES;
+  const maxCount =
+    params.kind === 'dossier'
+      ? MAX_DOSSIERS
+      : params.kind === 'document'
+        ? MAX_DOCUMENTS
+        : MAX_DATASETS;
+  const label =
+    params.kind === 'dossier'
+      ? 'dossiers'
+      : params.kind === 'document'
+        ? 'library documents'
+        : 'datasets';
+
+  if (params.itemBytes > maxItemBytes) {
+    return {
+      ok: false,
+      error: `This item exceeds the ${Math.round(maxItemBytes / 1000) / 1000} MB single-item storage limit.`,
+    };
+  }
+
+  const sb = getSupabaseClient();
+  let countWithoutItem = 0;
+  let bytesWithoutItem = 0;
+
+  if (sb) {
+    const { data, error } = await sb.rpc('get_workspace_usage', {
+      p_user_id: params.userId,
+      p_exclude_kind: params.kind,
+      p_exclude_id: params.itemId,
+    });
+    if (error) throw toDbError(error);
+    const row = (Array.isArray(data) ? data[0] : data) as
+      | {
+          dossier_count: number | string;
+          document_count: number | string;
+          dataset_count: number | string;
+          total_bytes: number | string;
+          exists_for_user: boolean;
+        }
+      | undefined;
+    if (!row) {
+      throw new DatabaseError('Workspace usage check returned no result.');
+    }
+    countWithoutItem =
+      params.kind === 'dossier'
+        ? Number(row.dossier_count ?? 0)
+        : params.kind === 'document'
+          ? Number(row.document_count ?? 0)
+          : Number(row.dataset_count ?? 0);
+    bytesWithoutItem = Number(row.total_bytes ?? 0);
+  } else {
+    const db = getSqliteDb();
+    const dRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(CAST(data_json AS BLOB))), 0) AS bytes
+           FROM dossiers WHERE user_id = ? AND NOT (? = 'dossier' AND id = ?)`
+      )
+      .get(params.userId, params.kind, params.itemId) as { cnt: number; bytes: number };
+    const docRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(CAST(data_json AS BLOB))), 0) AS bytes
+           FROM library_documents WHERE user_id = ? AND NOT (? = 'document' AND id = ?)`
+      )
+      .get(params.userId, params.kind, params.itemId) as { cnt: number; bytes: number };
+    const dsRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(CAST(data_json AS BLOB))), 0) AS bytes
+           FROM datasets WHERE user_id = ? AND NOT (? = 'dataset' AND id = ?)`
+      )
+      .get(params.userId, params.kind, params.itemId) as { cnt: number; bytes: number };
+
+    countWithoutItem =
+      params.kind === 'dossier'
+        ? Number(dRow.cnt ?? 0)
+        : params.kind === 'document'
+          ? Number(docRow.cnt ?? 0)
+          : Number(dsRow.cnt ?? 0);
+    bytesWithoutItem =
+      Number(dRow.bytes ?? 0) + Number(docRow.bytes ?? 0) + Number(dsRow.bytes ?? 0);
+  }
+
+  if (countWithoutItem >= maxCount) {
+    return {
+      ok: false,
+      error: `Workspace limit reached: each account can store up to ${maxCount} ${label}. Delete an existing item to continue.`,
+    };
+  }
+  if (bytesWithoutItem + params.itemBytes > MAX_TOTAL_WORKSPACE_BYTES) {
+    return {
+      ok: false,
+      error: `Workspace storage quota (${Math.round(MAX_TOTAL_WORKSPACE_BYTES / 1_000_000)} MB) exceeded. Delete older items before saving more.`,
+    };
+  }
+  return { ok: true };
+}
 
 export async function listUserDossiers(
   userId: string
@@ -1861,6 +2245,300 @@ export async function getTokenTransactionById(
   return r ? mapTokenTxRow(r) : null;
 }
 
+export async function reserveResearchTokensInDb(params: {
+  reservationId: string;
+  userId: string;
+  amount: number;
+  kind: string;
+  referenceId: string;
+  maxConcurrent: number;
+  ttlSeconds: number;
+}): Promise<{
+  ok: boolean;
+  exempt: boolean;
+  reason: string | null;
+  tokenBalance: number;
+  activeCount: number;
+}> {
+  const safeAmount = Math.max(0, Math.min(10_000, Math.round(params.amount)));
+  const safeMax = Math.max(1, Math.min(20, Math.trunc(params.maxConcurrent)));
+  const safeTtl = Math.max(30, Math.min(3600, Math.trunc(params.ttlSeconds)));
+  const sb = getSupabaseClient();
+  if (sb) {
+    const { data, error } = await sb.rpc('reserve_research_tokens', {
+      p_reservation_id: params.reservationId,
+      p_user_id: params.userId,
+      p_amount: safeAmount,
+      p_kind: params.kind,
+      p_reference_id: params.referenceId,
+      p_max_concurrent: safeMax,
+      p_ttl_seconds: safeTtl,
+    });
+    if (error) throw toDbError(error);
+    const row = (Array.isArray(data) ? data[0] : data) as
+      | {
+          ok: boolean;
+          exempt: boolean;
+          reason: string | null;
+          token_balance: number | string;
+          active_count: number | string;
+        }
+      | undefined;
+    if (!row) {
+      throw new DatabaseError('Token reservation function returned no result.');
+    }
+    return {
+      ok: Boolean(row.ok),
+      exempt: Boolean(row.exempt),
+      reason: row.reason ?? null,
+      tokenBalance: Number(row.token_balance ?? 0),
+      activeCount: Number(row.active_count ?? 0),
+    };
+  }
+
+  const db = getSqliteDb();
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const userRow = db
+      .prepare('SELECT access_tier, token_balance FROM users WHERE id = ?')
+      .get(params.userId) as
+      | { access_tier: string; token_balance: number }
+      | undefined;
+    if (!userRow) {
+      db.exec('ROLLBACK');
+      throw new DatabaseError('Account not found.');
+    }
+    const isAdmin = userRow.access_tier === 'administrator';
+    let balance = Number(userRow.token_balance ?? 0);
+
+    const expRow = db
+      .prepare(
+        'SELECT COALESCE(SUM(amount), 0) AS total FROM token_reservations WHERE user_id = ? AND expires_at <= ?'
+      )
+      .get(params.userId, now) as { total: number };
+    const refund = Number(expRow?.total ?? 0);
+    db.prepare(
+      'DELETE FROM token_reservations WHERE user_id = ? AND expires_at <= ?'
+    ).run(params.userId, now);
+    if (refund > 0 && !isAdmin) {
+      balance += refund;
+      db.prepare('UPDATE users SET token_balance = ? WHERE id = ?').run(
+        balance,
+        params.userId
+      );
+    }
+
+    const activeRow = db
+      .prepare(
+        'SELECT COUNT(*) AS cnt FROM token_reservations WHERE user_id = ? AND kind = ? AND expires_at > ?'
+      )
+      .get(params.userId, params.kind, now) as { cnt: number };
+    const activeCount = Number(activeRow?.cnt ?? 0);
+    if (activeCount >= safeMax) {
+      db.exec('COMMIT');
+      return {
+        ok: false,
+        exempt: isAdmin,
+        reason: 'CONCURRENT_LIMIT',
+        tokenBalance: isAdmin ? 0 : balance,
+        activeCount,
+      };
+    }
+
+    const hold = isAdmin ? 0 : safeAmount;
+    if (!isAdmin && balance < hold) {
+      db.exec('COMMIT');
+      return {
+        ok: false,
+        exempt: false,
+        reason: 'INSUFFICIENT_TOKENS',
+        tokenBalance: balance,
+        activeCount,
+      };
+    }
+    if (!isAdmin && hold > 0) {
+      balance -= hold;
+      db.prepare('UPDATE users SET token_balance = ? WHERE id = ?').run(
+        balance,
+        params.userId
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO token_reservations (id, user_id, amount, kind, reference_id, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      params.reservationId,
+      params.userId,
+      hold,
+      params.kind,
+      params.referenceId,
+      now + safeTtl * 1000,
+      nowIso
+    );
+    db.exec('COMMIT');
+    return {
+      ok: true,
+      exempt: isAdmin,
+      reason: null,
+      tokenBalance: isAdmin ? 0 : balance,
+      activeCount: activeCount + 1,
+    };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export async function settleResearchTokensInDb(params: {
+  reservationId: string;
+  actualCost: number;
+  referenceId: string;
+  description: string;
+}): Promise<{
+  settled: boolean;
+  exempt: boolean;
+  tokenCost: number;
+  tokenBalance: number;
+  transactionId: string | null;
+}> {
+  const safeCost = Math.max(0, Math.min(10_000, Math.round(params.actualCost)));
+  const sb = getSupabaseClient();
+  if (sb) {
+    const { data, error } = await sb.rpc('settle_research_tokens', {
+      p_reservation_id: params.reservationId,
+      p_actual_cost: safeCost,
+      p_reference_id: params.referenceId,
+      p_description: params.description.slice(0, 240),
+    });
+    if (error) throw toDbError(error);
+    const row = (Array.isArray(data) ? data[0] : data) as
+      | {
+          settled: boolean;
+          exempt: boolean;
+          token_cost: number | string;
+          token_balance: number | string;
+          transaction_id: string | null;
+        }
+      | undefined;
+    if (!row) {
+      throw new DatabaseError('Token settlement function returned no result.');
+    }
+    return {
+      settled: Boolean(row.settled),
+      exempt: Boolean(row.exempt),
+      tokenCost: Number(row.token_cost ?? 0),
+      tokenBalance: Number(row.token_balance ?? 0),
+      transactionId: row.transaction_id ?? null,
+    };
+  }
+
+  const db = getSqliteDb();
+  const nowIso = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const resRow = db
+      .prepare(
+        'SELECT id, user_id, amount, reference_id FROM token_reservations WHERE id = ?'
+      )
+      .get(params.reservationId) as
+      | { id: string; user_id: string; amount: number; reference_id: string | null }
+      | undefined;
+    if (!resRow) {
+      db.exec('COMMIT');
+      return {
+        settled: false,
+        exempt: false,
+        tokenCost: 0,
+        tokenBalance: 0,
+        transactionId: null,
+      };
+    }
+    db.prepare('DELETE FROM token_reservations WHERE id = ?').run(
+      params.reservationId
+    );
+
+    const userRow = db
+      .prepare('SELECT access_tier, token_balance FROM users WHERE id = ?')
+      .get(resRow.user_id) as
+      | { access_tier: string; token_balance: number }
+      | undefined;
+    if (!userRow) {
+      db.exec('COMMIT');
+      return {
+        settled: true,
+        exempt: false,
+        tokenCost: 0,
+        tokenBalance: 0,
+        transactionId: null,
+      };
+    }
+    if (userRow.access_tier === 'administrator') {
+      db.exec('COMMIT');
+      return {
+        settled: true,
+        exempt: true,
+        tokenCost: 0,
+        tokenBalance: 0,
+        transactionId: null,
+      };
+    }
+
+    const held = Number(resRow.amount ?? 0);
+    const actualCharge = Math.max(0, Math.min(held, safeCost));
+    const refund = held - actualCharge;
+    let balance = Number(userRow.token_balance ?? 0);
+    if (refund > 0) {
+      balance += refund;
+      db.prepare('UPDATE users SET token_balance = ? WHERE id = ?').run(
+        balance,
+        resRow.user_id
+      );
+    }
+
+    let txId: string | null = null;
+    if (actualCharge > 0) {
+      txId = `tok_spend_${crypto.randomBytes(6).toString('hex')}`;
+      db.prepare(
+        `INSERT INTO token_transactions (
+          id, user_id, kind, tokens_delta, balance_after,
+          amount_usd_cents, reference_id, description, created_at
+        ) VALUES (?, ?, 'research_spend', ?, ?, NULL, ?, ?, ?)`
+      ).run(
+        txId,
+        resRow.user_id,
+        -actualCharge,
+        balance,
+        params.referenceId || resRow.reference_id,
+        params.description.slice(0, 240),
+        nowIso
+      );
+    }
+
+    db.exec('COMMIT');
+    return {
+      settled: true,
+      exempt: false,
+      tokenCost: actualCharge,
+      tokenBalance: balance,
+      transactionId: txId,
+    };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
 export async function chargeResearchTokensInDb(params: {
   userId: string;
   cost: number;
@@ -1871,15 +2549,16 @@ export async function chargeResearchTokensInDb(params: {
   tokenCost: number;
   tokenBalance: number;
   transactionId: string | null;
+  insufficient: boolean;
 }> {
-  const boundedCost = Math.max(10, Math.min(100, Math.round(params.cost)));
+  const boundedCost = Math.max(1, Math.min(10_000, Math.round(params.cost)));
   const sb = getSupabaseClient();
   if (sb) {
     const { data, error } = await sb.rpc('charge_research_tokens', {
       p_user_id: params.userId,
       p_cost: boundedCost,
       p_reference_id: params.referenceId,
-      p_description: params.description,
+      p_description: params.description.slice(0, 240),
     });
     if (error) throw toDbError(error);
     const row = (Array.isArray(data) ? data[0] : data) as
@@ -1888,6 +2567,7 @@ export async function chargeResearchTokensInDb(params: {
           token_cost: number | string;
           token_balance: number | string;
           transaction_id: string | null;
+          insufficient?: boolean;
         }
       | undefined;
     if (!row) {
@@ -1898,6 +2578,7 @@ export async function chargeResearchTokensInDb(params: {
       tokenCost: Number(row.token_cost ?? 0),
       tokenBalance: Number(row.token_balance ?? 0),
       transactionId: row.transaction_id ?? null,
+      insufficient: Boolean(row.insufficient),
     };
   }
 
@@ -1921,12 +2602,22 @@ export async function chargeResearchTokensInDb(params: {
         tokenCost: 0,
         tokenBalance: 0,
         transactionId: null,
+        insufficient: false,
       };
     }
 
     const currentBalance = Number(row.token_balance ?? 0);
-    const actualCharge = Math.min(currentBalance, boundedCost);
-    const nextBalance = Math.max(0, currentBalance - actualCharge);
+    if (currentBalance < boundedCost) {
+      db.exec('COMMIT');
+      return {
+        exempt: false,
+        tokenCost: 0,
+        tokenBalance: currentBalance,
+        transactionId: null,
+        insufficient: true,
+      };
+    }
+    const nextBalance = currentBalance - boundedCost;
     const txId = `tok_spend_${crypto.randomBytes(6).toString('hex')}`;
 
     db.prepare('UPDATE users SET token_balance = ? WHERE id = ?').run(
@@ -1941,19 +2632,20 @@ export async function chargeResearchTokensInDb(params: {
     ).run(
       txId,
       params.userId,
-      -actualCharge,
+      -boundedCost,
       nextBalance,
       params.referenceId,
-      params.description,
+      params.description.slice(0, 240),
       now
     );
 
     db.exec('COMMIT');
     return {
       exempt: false,
-      tokenCost: actualCharge,
+      tokenCost: boundedCost,
       tokenBalance: nextBalance,
       transactionId: txId,
+      insufficient: false,
     };
   } catch (err) {
     try {
@@ -1963,6 +2655,42 @@ export async function chargeResearchTokensInDb(params: {
     }
     throw err;
   }
+}
+
+export async function verifyDatabaseSchema(): Promise<{
+  ready: boolean;
+  missing: string[];
+}> {
+  const sb = getSupabaseClient();
+  if (!sb) {
+    getSqliteDb();
+    return { ready: true, missing: [] };
+  }
+
+  const missing: string[] = [];
+
+  const [verCheck, resCheck, oauthCheck, rlCheck, fnCheck] = await Promise.all([
+    sb.from('users').select('token_version').limit(0),
+    sb.from('token_reservations').select('id').limit(0),
+    sb.from('oauth_states').select('state').limit(0),
+    sb.from('rate_limits').select('bucket_key').limit(0),
+    sb.rpc('silacia_schema_check'),
+  ]);
+
+  if (verCheck.error) missing.push('column:users.token_version');
+  if (resCheck.error) missing.push('table:token_reservations');
+  if (oauthCheck.error) missing.push('table:oauth_states');
+  if (rlCheck.error) missing.push('table:rate_limits');
+
+  if (fnCheck.error) {
+    missing.push('rpc:silacia_schema_check');
+  } else if (Array.isArray(fnCheck.data)) {
+    for (const fn of fnCheck.data) {
+      if (typeof fn === 'string') missing.push(`rpc:${fn}`);
+    }
+  }
+
+  return { ready: missing.length === 0, missing };
 }
 
 // --- Stripe Checkout Orders ---
@@ -2034,37 +2762,6 @@ export async function getStripeCheckoutOrder(
     )
     .get(stripeSessionId) as StripeOrderRow | undefined;
   return r ? mapStripeOrderRow(r) : null;
-}
-
-export async function markStripeCheckoutOrderFulfilled(params: {
-  stripeSessionId: string;
-  paymentIntentId: string | null;
-  fulfilledAt: string;
-}): Promise<boolean> {
-  const sb = getSupabaseClient();
-  if (sb) {
-    const { data, error } = await sb
-      .from('stripe_checkout_orders')
-      .update({
-        status: 'fulfilled',
-        payment_intent_id: params.paymentIntentId ?? null,
-        fulfilled_at: params.fulfilledAt,
-      })
-      .eq('stripe_session_id', params.stripeSessionId)
-      .eq('status', 'pending')
-      .select('stripe_session_id');
-    if (error) throw toDbError(error);
-    return Array.isArray(data) && data.length === 1;
-  }
-
-  const res = getSqliteDb()
-    .prepare(
-      `UPDATE stripe_checkout_orders
-       SET status = 'fulfilled', payment_intent_id = ?, fulfilled_at = ?
-       WHERE stripe_session_id = ? AND status = 'pending'`
-    )
-    .run(params.paymentIntentId ?? null, params.fulfilledAt, params.stripeSessionId);
-  return Number(res.changes) === 1;
 }
 
 export async function markStripeCheckoutOrderStatusIfPending(

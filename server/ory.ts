@@ -1,25 +1,13 @@
 import crypto from 'node:crypto';
+import { consumeOAuthStateAtomic, insertOAuthState } from './db.ts';
 
 export const ORY_CALLBACK_PATH = '/auth/ory/callback';
 export const ORY_STATE_COOKIE_NAME = 'ory_oauth_state_nonce';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
-const MAX_PENDING_STATES = 1000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const IPV4_LITERAL_REGEX = /^\d{1,3}(?:\.\d{1,3}){3}$/;
-
-interface PendingOryState {
-  nonceHash: string;
-  codeVerifier: string;
-  redirectUri: string;
-  expiresAt: number;
-}
-
-const globalStore = globalThis as typeof globalThis & {
-  __silaciaOryStates?: Map<string, PendingOryState>;
-};
-const pendingStates = (globalStore.__silaciaOryStates ??= new Map());
 
 function stripMatchingQuotes(value: string): string {
   const trimmed = value.trim();
@@ -115,46 +103,40 @@ function sha256Base64Url(value: string): string {
   return crypto.createHash('sha256').update(value, 'ascii').digest('base64url');
 }
 
-export function createOryOAuthState(redirectUri: string): {
+export async function createOryOAuthState(redirectUri: string): Promise<{
   state: string;
   nonce: string;
   codeChallenge: string;
-} {
-  const now = Date.now();
-  for (const [key, entry] of pendingStates.entries()) {
-    if (entry.expiresAt <= now) pendingStates.delete(key);
-  }
-  while (pendingStates.size >= MAX_PENDING_STATES) {
-    const oldest = pendingStates.keys().next().value;
-    if (!oldest) break;
-    pendingStates.delete(oldest);
-  }
-
+}> {
   const state = crypto.randomBytes(32).toString('hex');
   const nonce = crypto.randomBytes(32).toString('hex');
   const codeVerifier = crypto.randomBytes(32).toString('base64url');
   const codeChallenge = sha256Base64Url(codeVerifier);
 
-  pendingStates.set(state, {
+  await insertOAuthState({
+    state,
+    provider: 'ory',
+    mode: 'login',
+    userId: null,
     nonceHash: sha256Hex(nonce),
     codeVerifier,
     redirectUri,
-    expiresAt: now + STATE_TTL_MS,
+    expiresAt: Date.now() + STATE_TTL_MS,
   });
 
   return { state, nonce, codeChallenge };
 }
 
-export function consumeOryOAuthState(
+export async function consumeOryOAuthState(
   incomingState: string | undefined,
   cookieNonce: string | undefined
-):
+): Promise<
   | { valid: true; redirectUri: string; codeVerifier: string }
-  | { valid: false } {
+  | { valid: false }
+> {
   if (!incomingState || !cookieNonce) return { valid: false };
-  const entry = pendingStates.get(incomingState);
-  if (!entry) return { valid: false };
-  pendingStates.delete(incomingState);
+  const entry = await consumeOAuthStateAtomic(incomingState, 'ory');
+  if (!entry || !entry.codeVerifier) return { valid: false };
   if (entry.expiresAt <= Date.now()) return { valid: false };
 
   const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');

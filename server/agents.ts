@@ -18,8 +18,16 @@ import type {
   VerifiedClaim,
 } from '../src/types/research.ts';
 import { deduplicateAndRankSources, federatedDiscover } from './discovery.ts';
-import { getGeminiClient, withRetry } from './gemini.ts';
+import { formatGeminiError, getGeminiClient, withRetry } from './gemini.ts';
 import { retrieveRelevantLibrarySources } from './rag.ts';
+
+export function computeCitationTraceabilityPct(
+  claims: Array<{ supportingSourceIds: string[] }>
+): number {
+  if (claims.length === 0) return 0;
+  const cited = claims.filter((c) => c.supportingSourceIds.length > 0).length;
+  return Math.round((cited / claims.length) * 100);
+}
 
 export type PipelineEvent =
   | { type: 'trace'; traces: AgentTrace[] }
@@ -118,7 +126,8 @@ function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
 
 export async function detectCandidateGaps(
   question: string,
-  sources: ResearchSource[]
+  sources: ResearchSource[],
+  onModelCall?: () => void
 ): Promise<CandidateResearchGap[]> {
   if (sources.length === 0) return [];
   const ai = getGeminiClient();
@@ -130,6 +139,7 @@ export async function detectCandidateGaps(
     )
     .join('\n');
 
+  onModelCall?.();
   const resp = await withRetry(() =>
     ai.models.generateContent({
       model: 'gemini-4-hydrogen',
@@ -203,7 +213,12 @@ export async function runAutonomousResearchPipeline(
     multilingual?: boolean;
     libraryDocuments: LibraryDocument[];
   },
-  emit: (event: PipelineEvent) => void
+  emit: (event: PipelineEvent) => void,
+  onUsage?: (delta: {
+    modelCalls?: number;
+    webGroundingUsed?: boolean;
+    multilingualUsed?: boolean;
+  }) => void
 ): Promise<ResearchDossier> {
   const {
     id,
@@ -268,6 +283,7 @@ export async function runAutonomousResearchPipeline(
       startedAt: new Date().toISOString(),
     });
 
+    onUsage?.({ modelCalls: 1 });
     const planResp = await withRetry(() =>
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -355,9 +371,14 @@ Regional Priority: ${africaFirst ? 'Africa-First Intelligence & Global Comparati
         multilingual,
         languages: multilingual ? ['en', 'fr', 'pt', 'ar'] : ['en'],
         maxResults: 16,
+        onModelCall: () => onUsage?.({ modelCalls: 1 }),
       }),
       Promise.resolve(retrieveRelevantLibrarySources(question, libraryDocuments, 4)),
     ]);
+    onUsage?.({
+      webGroundingUsed: discoveryRes.webGroundingUsed,
+      multilingualUsed: discoveryRes.multilingualUsed,
+    });
 
     let sources = deduplicateAndRankSources(
       [...libraryHits, ...discoveryRes.sources],
@@ -380,7 +401,11 @@ Regional Priority: ${africaFirst ? 'Africa-First Intelligence & Global Comparati
           includeArxiv: true,
           includeWebGrounding: true,
           maxResults: 12,
+          onModelCall: () => onUsage?.({ modelCalls: 1 }),
         });
+        if (retryRes.webGroundingUsed) {
+          onUsage?.({ webGroundingUsed: true });
+        }
         sources = deduplicateAndRankSources([...sources, ...retryRes.sources], 18);
       }
     }
@@ -412,6 +437,7 @@ Regional Priority: ${africaFirst ? 'Africa-First Intelligence & Global Comparati
       startedAt: new Date().toISOString(),
     });
 
+    onUsage?.({ modelCalls: 1 });
     const councilResp = await withRetry(() =>
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -481,6 +507,7 @@ ${sourceCorpus}`,
       startedAt: new Date().toISOString(),
     });
 
+    onUsage?.({ modelCalls: 1 });
     const verResp = await withRetry(() =>
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -709,8 +736,11 @@ ${sourceCorpus}`,
       startedAt: new Date().toISOString(),
     });
 
-    const gapsPromise = detectCandidateGaps(question, sources);
+    const gapsPromise = detectCandidateGaps(question, sources, () =>
+      onUsage?.({ modelCalls: 1 })
+    );
 
+    onUsage?.({ modelCalls: 1 });
     const kgPromise = withRetry(() =>
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -768,6 +798,7 @@ ${cleanedClaims.map((c) => `${c.id}: ${c.statement}`).join('\n')}`,
       })
     );
 
+    onUsage?.({ modelCalls: 1 });
     const synthesisPromise = withRetry(() =>
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -877,19 +908,14 @@ ${sourceCorpus}`,
     const citedClaimsCount = cleanedClaims.filter(
       (c) => c.supportingSourceIds.length > 0
     ).length;
-    const traceabilityPct =
-      cleanedClaims.length > 0
-        ? Math.round((citedClaimsCount / cleanedClaims.length) * 100)
-        : sources.length > 0
-          ? 100
-          : 0;
+    const traceabilityPct = computeCitationTraceabilityPct(cleanedClaims);
 
     dossier.qualityMetrics = {
       sourceCount: sources.length,
       peerReviewedCount: sources.filter(
         (s) => s.origin === 'openalex' || s.origin === 'crossref'
       ).length,
-      openAccessCount: sources.filter((s) => s.openAccess).length,
+      openAccessCount: sources.filter((s) => s.openAccess === true).length,
       verifiedClaimCount: citedClaimsCount,
       conflictCount: cleanedGaps.filter((g) => g.type === 'contradiction').length,
       citationTraceabilityPct: traceabilityPct,
@@ -911,7 +937,7 @@ ${sourceCorpus}`,
     emit({ type: 'complete', dossier });
     return dossier;
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = formatGeminiError(err).message;
     dossier.status = 'failed';
     dossier.error = message;
     for (const t of traces) {

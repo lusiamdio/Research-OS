@@ -93,7 +93,8 @@ export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
         ],
         bullets: [
           'silacia_session: Essential authentication cookie preventing unauthorized session spoofing.',
-          'oauth_state_nonce: Short-lived (10-minute) HttpOnly cookie set solely during optional ORCID OAuth 2.0 sign-in to verify that the authorization callback matches the originating browser session.',
+          'oauth_state_nonce: Short-lived (10-minute) HttpOnly cookie set solely during optional ORCID OAuth 2.0 sign-in or account linking to verify that the authorization callback matches the originating browser session.',
+          'ory_oauth_state_nonce: Short-lived (10-minute) HttpOnly cookie set solely during optional Institutional SSO (Ory OIDC/SAML) sign-in to verify that the authorization callback matches the originating browser session.',
           'Local UI Storage: Theme preference (light/dark), reader typography settings, and optional remembered email on sign-in.',
         ],
       },
@@ -191,7 +192,7 @@ export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
       {
         heading: '1. Multi-Agent Architecture & Citation Grounding',
         paragraphs: [
-          'SILACIA coordinates specialist research agents that query open scholarly registries (OpenAlex, Crossref, arXiv, Semantic Scholar), construct evidence matrices, and cross-examine conflicting findings before compiling a dossier.',
+          'SILACIA coordinates specialist research agents that query open scholarly registries (OpenAlex, Crossref, arXiv), construct evidence matrices, and cross-examine conflicting findings before compiling a dossier.',
           'Every output dossier includes explicit traceability metrics showing the proportion of verified claims linked to retrieved publications or user-ingested repository chunks.',
         ],
       },
@@ -323,9 +324,9 @@ export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
     summary:
       'Inventory and governance standards for external infrastructure, payment processors, transactional email providers, generative model APIs, and open academic registries integrated by SILACIA.',
     keyTakeaways: [
-      'Open scholarly queries reach public academic APIs (OpenAlex, Crossref, arXiv, World Bank, ORCID public registry) using search terms only.',
-      'LLM inference executes via server-side Google Gemini API endpoints, and token top-up payments are processed through Stripe, Inc.',
-      'Optional transactional email (Resend) and scholar sign-in (ORCID OAuth 2.0) operate strictly when enabled for authentication and account recovery.',
+      'Open scholarly queries reach public academic APIs (OpenAlex, Crossref, arXiv, World Bank) using search terms or country codes only.',
+      'LLM inference executes via server-side Google Gemini API endpoints, persistent application data is stored in Supabase PostgreSQL (or local SQLite in development), and token top-up payments are processed through Stripe, Inc.',
+      'Optional transactional email (Resend), scholar sign-in (ORCID OAuth 2.0), and institutional SSO (Ory Network) operate strictly when enabled for authentication and account recovery.',
     ],
     sections: [
       {
@@ -334,11 +335,13 @@ export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
           'SILACIA engages external subprocessors strictly for defined operational purposes and minimizes personal data shared with each provider. Authenticated account credentials are never transmitted to bibliographic search registries.',
         ],
         bullets: [
-          'Google (Cloud Hosting & Gemini API): Application infrastructure and server-side generative model inference for research synthesis, PDF text extraction, and data analysis.',
+          'Google (Cloud Run Hosting & Gemini API): Application hosting and server-side generative model inference for research synthesis, PDF text extraction, and data analysis.',
+          'Supabase (PostgreSQL Database): Hosted relational database storing user accounts, workspace artifacts, token ledgers, OAuth state, and rate-limit records in the configured project region.',
           'Stripe, Inc.: Hosted checkout and payment processing for research token purchases ($3.00 USD per 1,000,000 tokens). SILACIA receives verified payment confirmation metadata and does not store payment card numbers.',
-          'Resend (when enabled): Transactional email delivery strictly for 6-digit multi-factor authentication verification codes and password recovery links.',
-          'ORCID (when enabled): Optional OAuth 2.0 scholar authentication (orcid.org) and public registry attribution lookups (pub.orcid.org).',
-          'Open Scholarly & Statistical Registries: OpenAlex, Crossref, arXiv, Semantic Scholar, and the World Bank API, queried using search terms or country codes to retrieve verified citations and indicators.',
+          'Resend (when enabled): Transactional email delivery strictly for 6-digit multi-factor authentication verification codes, password recovery links, and administrator delivery tests.',
+          'ORCID (when enabled): Optional OAuth 2.0 scholar authentication and account linking (orcid.org). Author attribution is recorded strictly from the OAuth code exchange.',
+          'Ory Network (when enabled): Optional OIDC/SAML 2.0 institutional single sign-on federation.',
+          'Open Scholarly & Statistical Registries: OpenAlex, Crossref, arXiv, and the World Bank API, queried using search terms or country codes to retrieve verified citations and indicators.',
         ],
       },
     ],
@@ -350,18 +353,18 @@ export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
     category: 'Security & Compliance',
     version: DOC_VERSION,
     effectiveDate: EFFECTIVE_DATE,
-    appliesTo: 'Cross-Border Research & Regional Cloud Clusters',
+    appliesTo: 'Cross-Border Research & Hosted Infrastructure',
     summary:
-      'Legal and architectural safeguards governing cross-border scientific collaboration and configurable regional data residency selections.',
+      'Legal and architectural disclosures governing cross-border scientific collaboration and single-region hosting of SILACIA.',
     keyTakeaways: [
-      'Administrators configure platform residency preferences (Africa & EU Sovereign Isolation, South Africa POPIA Node, Kenya East Africa Cluster, or EU GDPR Cloud).',
+      'SILACIA operates as a single-region deployment whose hosting region is determined by your Supabase PostgreSQL project and Google Cloud Run service settings.',
       'Cross-border transfers rely on recognized statutory safeguards under POPIA Section 72, GDPR Chapter V, and the AU Data Policy Framework.',
     ],
     sections: [
       {
-        heading: '1. Sovereign & Regional Isolation',
+        heading: '1. Hosting Region & Data Governance',
         paragraphs: [
-          'SILACIA recognizes the importance of African and institutional data sovereignty. Administrators can inspect and update the active data residency posture directly inside the Governance Console.',
+          'Data residency for SILACIA is managed at the infrastructure layer (Supabase PostgreSQL and Google Cloud Run deployment region) rather than switched per user inside the application. The Admin Console displays the active single-region posture as read-only.',
         ],
       },
     ],

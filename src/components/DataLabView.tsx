@@ -8,14 +8,15 @@ import {
   parseCsvText,
 } from '../utils/statistics';
 import { downloadTextFile } from '../utils/citations';
+import { apiFetch } from '../utils/api';
 
 interface DataLabViewProps {
-  sessionToken: string;
   datasets: DatasetRecord[];
   selectedDatasetId?: string;
   onSelectDatasetId?: (id?: string) => void;
   onAddDataset: (ds: DatasetRecord) => void;
   onDeleteDataset?: (id: string) => void;
+  onBalanceUpdated?: (nextBalance: number) => void;
 }
 
 const SAMPLE_AFRICA_RD_CSV = `Country,Region,GERD_Pct_GDP,Researchers_Per_Million,Internet_Penetration_Pct,Clean_Electricity_Pct,Digital_Gov_Index
@@ -31,12 +32,12 @@ Senegal,West Africa,0.58,546,60.0,22.4,0.59
 Ethiopia,East Africa,0.27,91,19.4,96.1,0.48`;
 
 export const DataLabView: React.FC<DataLabViewProps> = ({
-  sessionToken,
   datasets,
   selectedDatasetId,
   onSelectDatasetId,
   onAddDataset,
   onDeleteDataset,
+  onBalanceUpdated,
 }) => {
   const [activeId, setActiveId] = useState<string>(
     selectedDatasetId || datasets[0]?.id || ''
@@ -153,12 +154,9 @@ export const DataLabView: React.FC<DataLabViewProps> = ({
     setAnalyzing(true);
     setError(null);
     try {
-      const res = await fetch('/api/datalab/analyze', {
+      const res = await apiFetch('/api/datalab/analyze', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           datasetName: activeDataset.name,
           question: objective,
@@ -182,6 +180,9 @@ export const DataLabView: React.FC<DataLabViewProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Analysis failed');
       setAiAnalysis(data.analysis || '');
+      if (typeof data.tokenBalance === 'number') {
+        onBalanceUpdated?.(data.tokenBalance);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Analysis failed');
     } finally {
@@ -553,7 +554,7 @@ export const DataLabView: React.FC<DataLabViewProps> = ({
                 </div>
               ) : (
                 <p className="text-xs text-slate-400">
-                  Run the Data Analysis Agent to interpret the computed statistics and generate a reproducible Python script.
+                  Run the Data Analysis Agent to interpret the computed statistics and generate a reproducible Python script (10 tokens).
                 </p>
               )}
             </section>

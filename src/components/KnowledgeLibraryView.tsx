@@ -16,9 +16,12 @@ import type {
   ResearchMethodology,
   WorkspaceView,
 } from '../types/research';
+import { apiFetch } from '../utils/api';
+
+const MAX_PDF_BYTES = Math.floor(3.5 * 1024 * 1024);
+const MAX_TEXT_BYTES = 1_500_000;
 
 interface KnowledgeLibraryViewProps {
-  sessionToken: string;
   documents: LibraryDocument[];
   dossiers: ResearchDossier[];
   onAddDocument: (doc: LibraryDocument) => void;
@@ -32,10 +35,10 @@ interface KnowledgeLibraryViewProps {
     multilingual: boolean;
   }) => void;
   onNavigate: (view: WorkspaceView) => void;
+  onBalanceUpdated?: (nextBalance: number) => void;
 }
 
 export const KnowledgeLibraryView: React.FC<KnowledgeLibraryViewProps> = ({
-  sessionToken,
   documents,
   dossiers,
   onAddDocument,
@@ -44,6 +47,7 @@ export const KnowledgeLibraryView: React.FC<KnowledgeLibraryViewProps> = ({
   onDeleteDossier,
   onLaunchResearch,
   onNavigate,
+  onBalanceUpdated,
 }) => {
   const [collection, setCollection] = useState('Institutional Repository');
   const [searchQuery, setSearchQuery] = useState('');
@@ -70,6 +74,11 @@ export const KnowledgeLibraryView: React.FC<KnowledgeLibraryViewProps> = ({
       };
 
       if (isPdf) {
+        if (file.size > MAX_PDF_BYTES) {
+          throw new Error(
+            'PDF files must be 3.5 MB or smaller so they fit within the 5 MB upload limit.'
+          );
+        }
         const buffer = await file.arrayBuffer();
         const bytes = new Uint8Array(buffer);
         let binary = '';
@@ -79,20 +88,23 @@ export const KnowledgeLibraryView: React.FC<KnowledgeLibraryViewProps> = ({
         payload.base64Content = btoa(binary);
         payload.mimeType = 'application/pdf';
       } else {
+        if (file.size > MAX_TEXT_BYTES) {
+          throw new Error('Text documents must be 1.5 MB or smaller.');
+        }
         payload.textContent = await file.text();
       }
 
-      const res = await fetch('/api/library/ingest', {
+      const res = await apiFetch('/api/library/ingest', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Document ingestion failed');
       onAddDocument(data.document);
+      if (typeof data.tokenBalance === 'number') {
+        onBalanceUpdated?.(data.tokenBalance);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ingestion failed');
     } finally {
@@ -119,7 +131,7 @@ export const KnowledgeLibraryView: React.FC<KnowledgeLibraryViewProps> = ({
             Knowledge Library & Saved Projects
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Ingest institutional documents (PDF, TXT, MD, CSV, JSON) for RAG retrieval and manage saved dossiers.
+            Ingest institutional documents (PDF up to 3.5 MB — 15 tokens, TXT, MD, CSV, JSON) for RAG retrieval and manage saved dossiers.
           </p>
         </div>
 

@@ -1,11 +1,10 @@
+import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 
 export function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets.'
-    );
+    throw new Error('GEMINI_API_KEY_NOT_CONFIGURED');
   }
   return new GoogleGenAI({
     apiKey,
@@ -50,36 +49,56 @@ export function formatGeminiError(err: unknown): {
   status: number;
   message: string;
 } {
+  const ref = `err_${crypto.randomBytes(4).toString('hex')}`;
+  const raw = err instanceof Error ? err.message : String(err);
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+
+  console.error(`[SILACIA ${ref}]`, code ? `(${code})` : '', raw);
+
   if (err instanceof Error && err.name === 'DatabaseError') {
+    if (code === 'PGRST202' || code === '42P01' || code === '42703') {
+      return {
+        status: 503,
+        message: `Service setup is incomplete. Please try again shortly (ref: ${ref}).`,
+      };
+    }
     return {
       status: 500,
-      message: 'Unable to save workspace data right now. Please try again.',
+      message: `Unable to save workspace data right now. Please try again (ref: ${ref}).`,
     };
   }
-  const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('API_KEY_INVALID') || raw.includes('400')) {
-    return {
-      status: 400,
-      message:
-        'Gemini API key appears invalid. Please verify GEMINI_API_KEY in Settings > Secrets.',
-    };
-  }
-  if (raw.includes('PERMISSION_DENIED') || raw.includes('403')) {
-    return {
-      status: 403,
-      message:
-        'Permission denied by Gemini API. Check your API key in Settings > Secrets.',
-    };
-  }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+
+  if (raw.includes('RESOURCE_EXHAUSTED') || /\b429\b/.test(raw)) {
     return {
       status: 429,
-      message:
-        'Gemini API rate limit or quota reached. Please wait briefly or verify billing tier.',
+      message: `The AI service is temporarily busy. Please wait a moment and try again (ref: ${ref}).`,
     };
   }
-  if (raw.includes('GEMINI_API_KEY is not configured')) {
-    return { status: 500, message: raw };
+
+  if (
+    raw.includes('GEMINI_API_KEY_NOT_CONFIGURED') ||
+    raw.includes('API_KEY_INVALID') ||
+    raw.includes('PERMISSION_DENIED') ||
+    /\b403\b/.test(raw)
+  ) {
+    return {
+      status: 503,
+      message: `The research AI service is currently unavailable (ref: ${ref}).`,
+    };
   }
-  return { status: 500, message: raw || 'Unexpected Gemini orchestration error' };
+
+  if (/\b400\b/.test(raw) || raw.includes('INVALID_ARGUMENT')) {
+    return {
+      status: 400,
+      message: `The request could not be processed by the AI service. Please adjust your input and retry (ref: ${ref}).`,
+    };
+  }
+
+  return {
+    status: 500,
+    message: `An unexpected processing error occurred. Please try again (ref: ${ref}).`,
+  };
 }

@@ -1,9 +1,11 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import express from 'express';
+import helmet from 'helmet';
 import type Stripe from 'stripe';
-import path from 'path';
-import fs from 'fs';
-import { createServer as createViteServer } from 'vite';
 import { federatedDiscover } from './server/discovery.ts';
 import {
   detectCandidateGaps,
@@ -17,7 +19,7 @@ import {
   adminRemoveDirectory,
   adminUpdatePolicy,
   adminUpdateUserAccess,
-  claimInitialAdminAccount,
+  assertSessionSecretReady,
   clearSessionCookie,
   completePasswordReset,
   completeVerifiedOrcidLogin,
@@ -29,20 +31,27 @@ import {
   hasTrustedCsrfOrigin,
   isHttpsRequest,
   isSessionSecretConfigured,
+  linkVerifiedOrcidToUser,
   loginWithCredentials,
   parseCookies,
   registerResearcherAccount,
   requestPasswordReset,
   requireAdmin,
   requireAuth,
-  resolveSessionFromCookieOrHeader,
+  resolveSessionFromCookie,
   revokeToken,
   setSessionCookie,
+  unlinkOrcidFromUser,
   updateUserProfile,
   verifyMfaChallenge,
   type AuthenticatedRequest,
 } from './server/auth.ts';
-import { isDeliverableEmail, isEmailConfigured } from './server/email.ts';
+import {
+  getEmailFrom,
+  isDeliverableEmail,
+  isEmailConfigured,
+  sendTestEmail,
+} from './server/email.ts';
 import {
   ORCID_AUTHORIZE_URL,
   ORCID_CALLBACK_PATH,
@@ -67,6 +76,8 @@ import {
 } from './server/ory.ts';
 import { checkRateLimit, getClientIp } from './server/rateLimit.ts';
 import {
+  MAX_DOCUMENT_RAW_TEXT_CHARS,
+  checkWorkspaceQuota,
   deleteUserDataset,
   deleteUserDocument,
   deleteUserDossier,
@@ -80,18 +91,25 @@ import {
   upsertUserDataset,
   upsertUserDocument,
   upsertUserDossier,
+  verifyDatabaseSchema,
 } from './server/db.ts';
 import {
-  chargeCompletedResearchTokens,
-  estimateResearchTokenCost,
+  ENDPOINT_TOKEN_COSTS,
+  MAX_MILLIONS_PER_CHECKOUT,
+  MAX_RESEARCH_TOKENS,
+  TOKENS_PER_PURCHASE_PACK,
+  USD_CENTS_PER_MILLION_TOKENS,
+  calculateCompletedResearchTokenCost,
+  calculatePartialFailedResearchCost,
   expireOrFailStripeOrder,
   fulfillVerifiedStripePayment,
   getUserTokenWallet,
-  MAX_MILLIONS_PER_CHECKOUT,
   recordPendingStripeCheckoutOrder,
+  reserveEndpointTokens,
+  reserveTokensForRun,
+  settleEndpointTokens,
+  settleTokensForRun,
   stripeTransactionIdForSession,
-  TOKENS_PER_PURCHASE_PACK,
-  USD_CENTS_PER_MILLION_TOKENS,
   validateCheckoutMillions,
 } from './server/tokens.ts';
 import {
@@ -129,10 +147,73 @@ const asyncHandler =
     Promise.resolve(fn(req as AuthenticatedRequest, res, next)).catch(next);
   };
 
-async function startServer() {
+function sendOAuthPopupHtml(
+  res: express.Response,
+  status: number,
+  success: boolean,
+  errorMessage?: string
+): void {
+  const safeStatus = status >= 500 ? 500 : status;
+  const cspNonce = crypto.randomBytes(16).toString('base64');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader(
+    'Content-Security-Policy',
+    `default-src 'none'; script-src 'nonce-${cspNonce}'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`
+  );
+  res
+    .status(safeStatus)
+    .send(renderOAuthCallbackHtml(success, errorMessage, cspNonce));
+}
+
+export interface CreateAppOptions {
+  includeFrontend?: boolean;
+  schemaReady?: boolean;
+}
+
+export async function createApp(
+  options: CreateAppOptions = {}
+): Promise<express.Express> {
+  const schemaReady = options.schemaReady ?? true;
+  const isProd = process.env.NODE_ENV === 'production';
   const app = express();
   app.set('trust proxy', 1);
-  const PORT = Number(process.env.PORT || 3000);
+  app.disable('x-powered-by');
+
+  app.use(
+    helmet({
+      frameguard: isProd ? { action: 'deny' } : false,
+      hsts: isProd ? { maxAge: 31536000, includeSubDomains: true } : false,
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+      crossOriginEmbedderPolicy: false,
+      crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: isProd ? ["'self'"] : ["'self'", "'unsafe-inline'", "'unsafe-eval'"],
+          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+          fontSrc: ["'self'", 'https://fonts.gstatic.com'],
+          imgSrc: ["'self'", 'data:', 'https:'],
+          connectSrc: isProd ? ["'self'"] : ["'self'", 'ws:', 'wss:'],
+          objectSrc: ["'none'"],
+          baseUri: ["'self'"],
+          formAction: ["'self'"],
+          frameAncestors: isProd
+            ? ["'none'"]
+            : [
+                "'self'",
+                'https://aistudio.google.com',
+                'https://*.aistudio.google.com',
+                'https://*.googleusercontent.com',
+              ],
+        },
+      },
+    })
+  );
+
+  app.use((_req, res, next) => {
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
 
   // Stripe webhook MUST read the raw request body before express.json() parses it.
   app.post(
@@ -255,16 +336,21 @@ async function startServer() {
     })
   );
 
-  app.use(express.json({ limit: '18mb' }));
+  // Route-specific body limits must run before the default 1 MB JSON parser.
+  app.use('/api/library/ingest', express.json({ limit: '5mb' }));
+  app.use('/api/workspace/dossiers', express.json({ limit: '2mb' }));
+  app.use('/api/workspace/documents', express.json({ limit: '2mb' }));
+  app.use('/api/workspace/datasets', express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '1mb' }));
 
-  const enforceRateLimit = (
-    req: express.Request,
+  const enforceRateLimit = async (
+    _req: express.Request,
     res: express.Response,
     bucket: string,
     limit: number,
     windowMs: number
-  ): boolean => {
-    const result = checkRateLimit({ key: bucket, limit, windowMs });
+  ): Promise<boolean> => {
+    const result = await checkRateLimit({ key: bucket, limit, windowMs });
     if (!result.allowed) {
       res.setHeader('Retry-After', String(result.retryAfterSec));
       res.status(429).json({
@@ -275,9 +361,20 @@ async function startServer() {
     return true;
   };
 
+  const ensureSchemaReady = (res: express.Response): boolean => {
+    if (!schemaReady) {
+      res.status(503).json({
+        error:
+          'Database schema setup is incomplete. Run the latest migration before using metered features.',
+      });
+      return false;
+    }
+    return true;
+  };
+
   app.get('/api/health', (_req, res) => {
     res.json({
-      status: 'operational',
+      status: schemaReady ? 'operational' : 'degraded',
       timestamp: new Date().toISOString(),
       geminiConfigured: Boolean(
         process.env.GEMINI_API_KEY &&
@@ -292,6 +389,7 @@ async function startServer() {
       orySsoConfigured: isOrySsoConfigured(),
       supabaseConfigured: isSupabaseConfigured(),
       databaseMode: getDatabaseMode(),
+      schemaReady,
     });
   });
 
@@ -304,38 +402,9 @@ async function startServer() {
   );
 
   app.post(
-    '/api/auth/admin/claim',
-    asyncHandler(async (req, res) => {
-      if (!enforceRateLimit(req, res, `claim:${getClientIp(req)}`, 10, 3600_000)) {
-        return;
-      }
-      const body = (req.body || {}) as {
-        fullName?: string;
-        email?: string;
-        password?: string;
-        organisation?: string;
-        country?: string;
-      };
-      const result = await claimInitialAdminAccount({
-        fullName: String(body.fullName || ''),
-        email: String(body.email || ''),
-        password: String(body.password || ''),
-        organisation: String(body.organisation || ''),
-        country: typeof body.country === 'string' ? body.country : undefined,
-      });
-      if ('error' in result) {
-        res.status(result.status).json({ error: result.error });
-        return;
-      }
-      setSessionCookie(req, res, result.token, true);
-      res.json({ ...result, policy: await getPublicPolicySummary() });
-    })
-  );
-
-  app.post(
     '/api/auth/register',
     asyncHandler(async (req, res) => {
-      if (!enforceRateLimit(req, res, `reg:${getClientIp(req)}`, 20, 3600_000)) {
+      if (!(await enforceRateLimit(req, res, `reg:${getClientIp(req)}`, 20, 3600_000))) {
         return;
       }
       const body = (req.body || {}) as {
@@ -345,8 +414,6 @@ async function startServer() {
         country?: string;
         organisation?: string;
         role?: ResearchRoleOption;
-        orcidId?: string;
-        orcidVerifiedName?: string;
       };
       const result = await registerResearcherAccount({
         fullName: String(body.fullName || ''),
@@ -355,18 +422,13 @@ async function startServer() {
         country: String(body.country || 'South Africa'),
         organisation: String(body.organisation || ''),
         role: body.role || 'Academic researcher',
-        orcidId: typeof body.orcidId === 'string' ? body.orcidId : undefined,
-        orcidVerifiedName:
-          typeof body.orcidVerifiedName === 'string'
-            ? body.orcidVerifiedName
-            : undefined,
       });
       if ('error' in result) {
         res.status(result.status).json({ error: result.error });
         return;
       }
       setSessionCookie(req, res, result.token, true);
-      res.json({ ...result, policy: await getPublicPolicySummary() });
+      res.json({ user: result.user, policy: await getPublicPolicySummary() });
     })
   );
 
@@ -374,7 +436,7 @@ async function startServer() {
     '/api/auth/login',
     asyncHandler(async (req, res) => {
       const ip = getClientIp(req);
-      if (!enforceRateLimit(req, res, `login_ip:${ip}`, 30, 900_000)) {
+      if (!(await enforceRateLimit(req, res, `login_ip:${ip}`, 30, 900_000))) {
         return;
       }
       const body = (req.body || {}) as {
@@ -386,30 +448,45 @@ async function startServer() {
       const normalizedEmail = String(body.email || '').trim().toLowerCase();
       if (
         normalizedEmail &&
-        !enforceRateLimit(req, res, `login_email:${normalizedEmail}`, 15, 900_000)
+        !(await enforceRateLimit(req, res, `login_email:${normalizedEmail}`, 15, 900_000))
       ) {
         return;
       }
+      const accessTier: AuthAccessTier =
+        body.accessTier === 'administrator' || body.accessTier === 'institutional'
+          ? body.accessTier
+          : 'individual';
       const result = await loginWithCredentials({
         email: normalizedEmail,
         password: String(body.password || ''),
-        accessTier: body.accessTier || 'individual',
+        accessTier,
       });
       if ('error' in result) {
         res.status(result.status).json({ error: result.error });
         return;
       }
-      if ('token' in result && result.token) {
+      if ('token' in result) {
         setSessionCookie(req, res, result.token, body.rememberMe !== false);
+        res.json({
+          user: result.user,
+          mfaRequired: false,
+          policy: await getPublicPolicySummary(),
+        });
+        return;
       }
-      res.json({ ...result, policy: await getPublicPolicySummary() });
+      res.json({
+        mfaRequired: true,
+        challengeId: result.challengeId,
+        email: result.email,
+        policy: await getPublicPolicySummary(),
+      });
     })
   );
 
   app.post(
     '/api/auth/mfa/verify',
     asyncHandler(async (req, res) => {
-      if (!enforceRateLimit(req, res, `mfa:${getClientIp(req)}`, 20, 900_000)) {
+      if (!(await enforceRateLimit(req, res, `mfa:${getClientIp(req)}`, 20, 900_000))) {
         return;
       }
       const body = (req.body || {}) as {
@@ -426,49 +503,93 @@ async function startServer() {
         return;
       }
       setSessionCookie(req, res, result.token, body.rememberMe !== false);
-      res.json({ ...result, policy: await getPublicPolicySummary() });
+      res.json({ user: result.user, policy: await getPublicPolicySummary() });
     })
   );
 
-  // Unverified client-asserted SSO/ORCID logins are permanently disabled.
-  app.post('/api/auth/sso', (_req, res) => {
-    if (isOrySsoConfigured()) {
-      res.status(400).json({
-        error:
-          'Direct SSO assertions are disabled. Use the Institutional SSO sign-in button to authenticate with Ory.',
-      });
-      return;
-    }
-    res.status(503).json({
-      error:
-        'External Institutional SSO (SAML 2.0 / OIDC) is not configured yet. Sign in with your institutional email and password instead.',
-    });
-  });
+  // Verified ORCID OAuth 2.0 popup flow (sign-in or ?mode=link for an existing account).
+  app.get(
+    '/api/auth/orcid/url',
+    asyncHandler(async (req, res) => {
+      const isLinkMode = req.query.mode === 'link';
+      let linkUserId: string | null = null;
 
-  // Verified ORCID OAuth 2.0 popup flow (active when ORCID_CLIENT_ID & ORCID_CLIENT_SECRET are set).
-  app.get('/api/auth/orcid/url', (req, res) => {
-    if (!enforceRateLimit(req, res, `orcid_url:${getClientIp(req)}`, 30, 900_000)) {
-      return;
-    }
-    if (!isOrcidOauthConfigured()) {
-      res.status(503).json({
-        error: 'ORCID OAuth sign-in is not configured on this server.',
+      if (isLinkMode) {
+        const session = await resolveSessionFromCookie(req);
+        if (!session) {
+          res.status(401).json({ error: 'Authentication required to link ORCID.' });
+          return;
+        }
+        if (!hasTrustedCsrfOrigin(req)) {
+          res.status(403).json({ error: 'Cross-site request blocked.' });
+          return;
+        }
+        linkUserId = session.user.id;
+        if (!(await enforceRateLimit(req, res, `orcid_url:${linkUserId}`, 30, 900_000))) {
+          return;
+        }
+      } else {
+        if (
+          !(await enforceRateLimit(
+            req,
+            res,
+            `orcid_url:${getClientIp(req)}`,
+            30,
+            900_000
+          ))
+        ) {
+          return;
+        }
+      }
+
+      if (!isOrcidOauthConfigured()) {
+        res.status(503).json({
+          error: 'ORCID OAuth sign-in is not configured on this server.',
+        });
+        return;
+      }
+      const origin = resolveTrustedAppOrigin(req);
+      const redirectUri = `${origin}${ORCID_CALLBACK_PATH}`;
+      const { state, nonce } = await createOrcidOAuthState({
+        redirectUri,
+        mode: isLinkMode ? 'link' : 'login',
+        userId: linkUserId,
       });
-      return;
-    }
-    const origin = resolveTrustedAppOrigin(req);
-    const redirectUri = `${origin}${ORCID_CALLBACK_PATH}`;
-    const { state, nonce } = createOrcidOAuthState(redirectUri);
-    const https = isHttpsRequest(req);
-    res.cookie(ORCID_STATE_COOKIE_NAME, nonce, {
-      httpOnly: true,
-      secure: https,
-      sameSite: https ? 'none' : 'lax',
-      path: ORCID_CALLBACK_PATH,
-      maxAge: 10 * 60 * 1000,
-    });
-    res.json({ url: buildOrcidAuthorizeUrl({ redirectUri, state }) });
-  });
+      const https = isHttpsRequest(req);
+      res.cookie(ORCID_STATE_COOKIE_NAME, nonce, {
+        httpOnly: true,
+        secure: https,
+        sameSite: https ? 'none' : 'lax',
+        path: ORCID_CALLBACK_PATH,
+        maxAge: 10 * 60 * 1000,
+      });
+      res.json({ url: buildOrcidAuthorizeUrl({ redirectUri, state }) });
+    })
+  );
+
+  app.delete(
+    '/api/auth/orcid',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      if (
+        !(await enforceRateLimit(
+          req,
+          res,
+          `orcid_unlink:${req.authUser!.id}`,
+          20,
+          900_000
+        ))
+      ) {
+        return;
+      }
+      const result = await unlinkOrcidFromUser(req.authUser!.id);
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({ user: result.user, policy: await getPublicPolicySummary() });
+    })
+  );
 
   const handleOrcidCallback = async (
     req: express.Request,
@@ -481,13 +602,10 @@ async function startServer() {
       sameSite: https ? 'none' : 'lax',
       path: ORCID_CALLBACK_PATH,
     });
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
 
     const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
     if (oauthError) {
-      res
-        .status(400)
-        .send(renderOAuthCallbackHtml(false, 'ORCID sign-in was cancelled or denied.'));
+      sendOAuthPopupHtml(res, 400, false, 'ORCID sign-in was cancelled or denied.');
       return;
     }
 
@@ -496,49 +614,62 @@ async function startServer() {
     const cookies = parseCookies(req.headers.cookie);
     const cookieNonce = cookies[ORCID_STATE_COOKIE_NAME];
 
-    const stateCheck = consumeOrcidOAuthState(state, cookieNonce);
-    if (!code || !stateCheck.valid) {
-      res
-        .status(400)
-        .send(
-          renderOAuthCallbackHtml(
-            false,
-            'ORCID sign-in session could not be verified. Please try again.'
-          )
-        );
-      return;
-    }
-
     try {
+      const stateCheck = await consumeOrcidOAuthState(state, cookieNonce);
+      if (!code || !stateCheck.valid) {
+        sendOAuthPopupHtml(
+          res,
+          400,
+          false,
+          'ORCID sign-in session could not be verified. Please try again.'
+        );
+        return;
+      }
+
       const exchanged = await exchangeOrcidCode({
         code,
         redirectUri: stateCheck.redirectUri,
       });
       if (!exchanged.ok) {
-        res.status(400).send(renderOAuthCallbackHtml(false, exchanged.error));
+        sendOAuthPopupHtml(res, 400, false, exchanged.error);
         return;
       }
+
+      if (stateCheck.mode === 'link') {
+        if (!stateCheck.userId) {
+          sendOAuthPopupHtml(res, 400, false, 'ORCID link session is invalid.');
+          return;
+        }
+        const linked = await linkVerifiedOrcidToUser({
+          userId: stateCheck.userId,
+          orcidId: exchanged.orcidId,
+          verifiedName: exchanged.verifiedName,
+        });
+        if ('error' in linked) {
+          sendOAuthPopupHtml(res, linked.status, false, linked.error);
+          return;
+        }
+        sendOAuthPopupHtml(res, 200, true);
+        return;
+      }
+
       const loginResult = await completeVerifiedOrcidLogin({
         orcidId: exchanged.orcidId,
         verifiedName: exchanged.verifiedName,
       });
       if ('error' in loginResult) {
-        res
-          .status(loginResult.status >= 500 ? 500 : loginResult.status)
-          .send(renderOAuthCallbackHtml(false, loginResult.error));
+        sendOAuthPopupHtml(res, loginResult.status, false, loginResult.error);
         return;
       }
       setSessionCookie(req, res, loginResult.token, true, { partitioned: false });
-      res.status(200).send(renderOAuthCallbackHtml(true));
+      sendOAuthPopupHtml(res, 200, true);
     } catch {
-      res
-        .status(500)
-        .send(
-          renderOAuthCallbackHtml(
-            false,
-            'An unexpected error occurred while completing ORCID sign-in.'
-          )
-        );
+      sendOAuthPopupHtml(
+        res,
+        500,
+        false,
+        'An unexpected error occurred while completing ORCID authentication.'
+      );
     }
   };
 
@@ -546,33 +677,38 @@ async function startServer() {
   app.get(`${ORCID_CALLBACK_PATH}/`, asyncHandler(handleOrcidCallback));
 
   // Verified Ory Network OAuth 2.0 / OIDC Institutional SSO popup flow (PKCE S256).
-  app.get('/api/auth/ory/url', (req, res) => {
-    if (!enforceRateLimit(req, res, `ory_url:${getClientIp(req)}`, 30, 900_000)) {
-      return;
-    }
-    if (!isOrySsoConfigured()) {
-      res.status(503).json({
-        error: 'Institutional SSO (Ory) is not configured on this server.',
+  app.get(
+    '/api/auth/ory/url',
+    asyncHandler(async (req, res) => {
+      if (
+        !(await enforceRateLimit(req, res, `ory_url:${getClientIp(req)}`, 30, 900_000))
+      ) {
+        return;
+      }
+      if (!isOrySsoConfigured()) {
+        res.status(503).json({
+          error: 'Institutional SSO (Ory) is not configured on this server.',
+        });
+        return;
+      }
+      const origin = resolveTrustedAppOrigin(req);
+      const redirectUri = `${origin}${ORY_CALLBACK_PATH}`;
+      const { state, nonce, codeChallenge } = await createOryOAuthState(redirectUri);
+      const https = isHttpsRequest(req);
+      res.cookie(ORY_STATE_COOKIE_NAME, nonce, {
+        httpOnly: true,
+        secure: https,
+        sameSite: https ? 'none' : 'lax',
+        path: ORY_CALLBACK_PATH,
+        maxAge: 10 * 60 * 1000,
       });
-      return;
-    }
-    const origin = resolveTrustedAppOrigin(req);
-    const redirectUri = `${origin}${ORY_CALLBACK_PATH}`;
-    const { state, nonce, codeChallenge } = createOryOAuthState(redirectUri);
-    const https = isHttpsRequest(req);
-    res.cookie(ORY_STATE_COOKIE_NAME, nonce, {
-      httpOnly: true,
-      secure: https,
-      sameSite: https ? 'none' : 'lax',
-      path: ORY_CALLBACK_PATH,
-      maxAge: 10 * 60 * 1000,
-    });
-    const loginHint =
-      typeof req.query.login_hint === 'string' ? req.query.login_hint : undefined;
-    res.json({
-      url: buildOryAuthorizeUrl({ redirectUri, state, codeChallenge, loginHint }),
-    });
-  });
+      const loginHint =
+        typeof req.query.login_hint === 'string' ? req.query.login_hint : undefined;
+      res.json({
+        url: buildOryAuthorizeUrl({ redirectUri, state, codeChallenge, loginHint }),
+      });
+    })
+  );
 
   const handleOryCallback = async (
     req: express.Request,
@@ -585,18 +721,15 @@ async function startServer() {
       sameSite: https ? 'none' : 'lax',
       path: ORY_CALLBACK_PATH,
     });
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
 
     const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
     if (oauthError) {
-      res
-        .status(400)
-        .send(
-          renderOAuthCallbackHtml(
-            false,
-            'Institutional sign-in was cancelled or denied.'
-          )
-        );
+      sendOAuthPopupHtml(
+        res,
+        400,
+        false,
+        'Institutional sign-in was cancelled or denied.'
+      );
       return;
     }
 
@@ -605,27 +738,25 @@ async function startServer() {
     const cookies = parseCookies(req.headers.cookie);
     const cookieNonce = cookies[ORY_STATE_COOKIE_NAME];
 
-    const stateCheck = consumeOryOAuthState(state, cookieNonce);
-    if (!code || !stateCheck.valid) {
-      res
-        .status(400)
-        .send(
-          renderOAuthCallbackHtml(
-            false,
-            'Institutional sign-in session could not be verified. Please try again.'
-          )
-        );
-      return;
-    }
-
     try {
+      const stateCheck = await consumeOryOAuthState(state, cookieNonce);
+      if (!code || !stateCheck.valid) {
+        sendOAuthPopupHtml(
+          res,
+          400,
+          false,
+          'Institutional sign-in session could not be verified. Please try again.'
+        );
+        return;
+      }
+
       const exchanged = await exchangeOryCodeAndFetchProfile({
         code,
         redirectUri: stateCheck.redirectUri,
         codeVerifier: stateCheck.codeVerifier,
       });
       if (!exchanged.ok) {
-        res.status(400).send(renderOAuthCallbackHtml(false, exchanged.error));
+        sendOAuthPopupHtml(res, 400, false, exchanged.error);
         return;
       }
       const loginResult = await completeVerifiedOryLogin({
@@ -635,22 +766,18 @@ async function startServer() {
         fullName: exchanged.fullName,
       });
       if ('error' in loginResult) {
-        res
-          .status(loginResult.status >= 500 ? 500 : loginResult.status)
-          .send(renderOAuthCallbackHtml(false, loginResult.error));
+        sendOAuthPopupHtml(res, loginResult.status, false, loginResult.error);
         return;
       }
       setSessionCookie(req, res, loginResult.token, true, { partitioned: false });
-      res.status(200).send(renderOAuthCallbackHtml(true));
+      sendOAuthPopupHtml(res, 200, true);
     } catch {
-      res
-        .status(500)
-        .send(
-          renderOAuthCallbackHtml(
-            false,
-            'An unexpected error occurred while completing institutional sign-in.'
-          )
-        );
+      sendOAuthPopupHtml(
+        res,
+        500,
+        false,
+        'An unexpected error occurred while completing institutional sign-in.'
+      );
     }
   };
 
@@ -660,7 +787,9 @@ async function startServer() {
   app.post(
     '/api/auth/forgot-password',
     asyncHandler(async (req, res) => {
-      if (!enforceRateLimit(req, res, `forgot:${getClientIp(req)}`, 10, 900_000)) {
+      if (
+        !(await enforceRateLimit(req, res, `forgot:${getClientIp(req)}`, 10, 900_000))
+      ) {
         return;
       }
       const { email } = (req.body || {}) as { email?: string };
@@ -680,7 +809,9 @@ async function startServer() {
   app.post(
     '/api/auth/reset-password',
     asyncHandler(async (req, res) => {
-      if (!enforceRateLimit(req, res, `reset:${getClientIp(req)}`, 15, 900_000)) {
+      if (
+        !(await enforceRateLimit(req, res, `reset:${getClientIp(req)}`, 15, 900_000))
+      ) {
         return;
       }
       const { token, newPassword } = (req.body || {}) as {
@@ -695,52 +826,8 @@ async function startServer() {
         res.status(result.status).json({ error: result.error });
         return;
       }
+      clearSessionCookie(req, res);
       res.json(result);
-    })
-  );
-
-  app.post(
-    '/api/auth/orcid/verify',
-    asyncHandler(async (req, res) => {
-    if (!enforceRateLimit(req, res, `orcid_ver:${getClientIp(req)}`, 30, 900_000)) {
-      return;
-    }
-    const { orcidId } = (req.body || {}) as { orcidId?: string };
-    const cleaned = (orcidId || '').trim().toUpperCase();
-    if (!/^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/.test(cleaned)) {
-      res.status(400).json({
-        error: 'ORCID iD must match the 16-digit format (e.g., 0000-0002-1825-0097).',
-      });
-      return;
-    }
-    try {
-      const orcidRes = await fetch(
-        `https://pub.orcid.org/v3.0/${encodeURIComponent(cleaned)}/person`,
-        { headers: { Accept: 'application/json' } }
-      );
-      if (!orcidRes.ok) {
-        res.status(404).json({
-          error: 'ORCID iD could not be located in the public ORCID registry.',
-        });
-        return;
-      }
-      const data = (await orcidRes.json()) as {
-        name?: {
-          'credit-name'?: { value?: string };
-          'given-names'?: { value?: string };
-          'family-name'?: { value?: string };
-        };
-      };
-      const credit = data.name?.['credit-name']?.value;
-      const given = data.name?.['given-names']?.value || '';
-      const family = data.name?.['family-name']?.value || '';
-      const verifiedName = (credit || `${given} ${family}`).trim() || cleaned;
-      res.json({ orcidId: cleaned, verifiedName });
-    } catch {
-      res.status(502).json({
-        error: 'Unable to reach public ORCID registry at the moment.',
-      });
-    }
     })
   );
 
@@ -754,7 +841,7 @@ async function startServer() {
         });
         return;
       }
-      const resolved = await resolveSessionFromCookieOrHeader(req);
+      const resolved = await resolveSessionFromCookie(req);
       if (!resolved) {
         clearSessionCookie(req, res);
         res.status(401).json({
@@ -765,7 +852,6 @@ async function startServer() {
       }
       res.json({
         authenticated: true,
-        token: resolved.token,
         user: resolved.user,
         policy: await getPublicPolicySummary(),
       });
@@ -787,14 +873,19 @@ async function startServer() {
       const body = (req.body || {}) as {
         role?: ResearchRoleOption;
         interests?: ResearchInterestOption[];
-        orcidId?: string;
-        orcidVerifiedName?: string;
         mfaEnabled?: boolean;
         onboardingCompleted?: boolean;
         organisation?: string;
         country?: string;
       };
-      const updated = await updateUserProfile(req.authUser!.id, body);
+      const updated = await updateUserProfile(req.authUser!.id, {
+        role: body.role,
+        interests: body.interests,
+        mfaEnabled: body.mfaEnabled,
+        onboardingCompleted: body.onboardingCompleted,
+        organisation: body.organisation,
+        country: body.country,
+      });
       if (!updated) {
         res.status(404).json({ error: 'Profile not found.' });
         return;
@@ -812,7 +903,13 @@ async function startServer() {
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
       if (
-        !enforceRateLimit(req, res, `del_acct:${req.authUser!.id}`, 10, 3600_000)
+        !(await enforceRateLimit(
+          req,
+          res,
+          `del_acct:${req.authUser!.id}`,
+          10,
+          3600_000
+        ))
       ) {
         return;
       }
@@ -834,12 +931,11 @@ async function startServer() {
   app.post(
     '/api/auth/logout',
     asyncHandler(async (req, res) => {
-      const authHeader = req.headers.authorization || '';
-      if (!authHeader.startsWith('Bearer ') && !hasTrustedCsrfOrigin(req)) {
+      if (!hasTrustedCsrfOrigin(req)) {
         res.status(403).json({ error: 'Untrusted cross-origin logout request.' });
         return;
       }
-      const resolved = await resolveSessionFromCookieOrHeader(req);
+      const resolved = await resolveSessionFromCookie(req);
       if (resolved) {
         await revokeToken(resolved.jti);
       }
@@ -864,6 +960,7 @@ async function startServer() {
           stripeMode: getStripeMode(),
           sessionSecretConfigured: isSessionSecretConfigured(),
           emailConfigured: isEmailConfigured(),
+          emailFrom: getEmailFrom(),
           orcidOauthConfigured: isOrcidOauthConfigured(),
           orcidAuthorizeUrl: ORCID_AUTHORIZE_URL,
           orcidTokenUrl: ORCID_TOKEN_URL,
@@ -873,8 +970,38 @@ async function startServer() {
           oryTokenUrl: oryEndpoints?.tokenUrl,
           oryCallbackUrl: `${getPublicAppOrigin()}${ORY_CALLBACK_PATH}`,
           databaseMode: getDatabaseMode(),
+          schemaReady,
         },
       });
+    })
+  );
+
+  app.post(
+    '/api/admin/email/test',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const admin = req.authUser!;
+      if (
+        !(await enforceRateLimit(req, res, `email_test:${admin.id}`, 5, 900_000))
+      ) {
+        return;
+      }
+      if (!isEmailConfigured()) {
+        res.status(503).json({
+          error: 'Email delivery is not configured yet (RESEND_API_KEY missing).',
+        });
+        return;
+      }
+      const sent = await sendTestEmail({
+        to: admin.email,
+        fullName: admin.fullName,
+      });
+      if (!sent.ok) {
+        res.status(502).json({ error: sent.error });
+        return;
+      }
+      res.json({ ok: true, to: admin.email, from: getEmailFrom() });
     })
   );
 
@@ -910,13 +1037,11 @@ async function startServer() {
         requireInstitutionalMfa?: unknown;
         allowSelfRegistration?: unknown;
         enforceOrcidForPublish?: unknown;
-        defaultDataResidency?: unknown;
       };
       const policy = await adminUpdatePolicy({
         requireInstitutionalMfa: body.requireInstitutionalMfa,
         allowSelfRegistration: body.allowSelfRegistration,
         enforceOrcidForPublish: body.enforceOrcidForPublish,
-        defaultDataResidency: body.defaultDataResidency,
       });
       res.json({ policy });
     })
@@ -988,13 +1113,14 @@ async function startServer() {
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
       if (
-        !enforceRateLimit(req, res, `checkout:${getClientIp(req)}`, 30, 900_000)
+        !(await enforceRateLimit(
+          req,
+          res,
+          `checkout:${req.authUser!.id}`,
+          30,
+          900_000
+        ))
       ) {
-        return;
-      }
-      const authHeader = req.headers.authorization || '';
-      if (!authHeader.startsWith('Bearer ') && !hasTrustedCsrfOrigin(req)) {
-        res.status(403).json({ error: 'Untrusted cross-origin checkout request.' });
         return;
       }
 
@@ -1100,19 +1226,14 @@ async function startServer() {
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
       if (
-        !enforceRateLimit(
+        !(await enforceRateLimit(
           req,
           res,
-          `checkout_ver:${getClientIp(req)}`,
+          `checkout_ver:${req.authUser!.id}`,
           60,
           900_000
-        )
+        ))
       ) {
-        return;
-      }
-      const authHeader = req.headers.authorization || '';
-      if (!authHeader.startsWith('Bearer ') && !hasTrustedCsrfOrigin(req)) {
-        res.status(403).json({ error: 'Untrusted cross-origin verify request.' });
         return;
       }
 
@@ -1234,6 +1355,10 @@ async function startServer() {
     '/api/workspace/dossiers',
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const userId = req.authUser!.id;
+      if (!(await enforceRateLimit(req, res, `ws_write:${userId}`, 60, 900_000))) {
+        return;
+      }
       const { dossier } = (req.body || {}) as { dossier?: ResearchDossier };
       if (
         !dossier ||
@@ -1245,7 +1370,17 @@ async function startServer() {
         res.status(400).json({ error: 'Valid dossier payload is required.' });
         return;
       }
-      const saved = await upsertUserDossier(req.authUser!.id, dossier);
+      const quota = await checkWorkspaceQuota({
+        userId,
+        kind: 'dossier',
+        itemId: dossier.id,
+        itemBytes: Buffer.byteLength(JSON.stringify(dossier), 'utf8'),
+      });
+      if (!quota.ok) {
+        res.status(413).json({ error: quota.error });
+        return;
+      }
+      const saved = await upsertUserDossier(userId, dossier);
       if (!saved) {
         res
           .status(409)
@@ -1273,6 +1408,10 @@ async function startServer() {
     '/api/workspace/documents',
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const userId = req.authUser!.id;
+      if (!(await enforceRateLimit(req, res, `ws_write:${userId}`, 60, 900_000))) {
+        return;
+      }
       const { document } = (req.body || {}) as { document?: LibraryDocument };
       if (
         !document ||
@@ -1284,7 +1423,26 @@ async function startServer() {
         res.status(400).json({ error: 'Valid document payload is required.' });
         return;
       }
-      const saved = await upsertUserDocument(req.authUser!.id, document);
+      if (
+        typeof document.rawText === 'string' &&
+        document.rawText.length > MAX_DOCUMENT_RAW_TEXT_CHARS
+      ) {
+        res.status(413).json({
+          error: `Document text exceeds the ${MAX_DOCUMENT_RAW_TEXT_CHARS.toLocaleString()}-character limit.`,
+        });
+        return;
+      }
+      const quota = await checkWorkspaceQuota({
+        userId,
+        kind: 'document',
+        itemId: document.id,
+        itemBytes: Buffer.byteLength(JSON.stringify(document), 'utf8'),
+      });
+      if (!quota.ok) {
+        res.status(413).json({ error: quota.error });
+        return;
+      }
+      const saved = await upsertUserDocument(userId, document);
       if (!saved) {
         res
           .status(409)
@@ -1312,6 +1470,10 @@ async function startServer() {
     '/api/workspace/datasets',
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const userId = req.authUser!.id;
+      if (!(await enforceRateLimit(req, res, `ws_write:${userId}`, 60, 900_000))) {
+        return;
+      }
       const { dataset } = (req.body || {}) as { dataset?: DatasetRecord };
       if (
         !dataset ||
@@ -1325,7 +1487,17 @@ async function startServer() {
         res.status(400).json({ error: 'Valid dataset payload is required.' });
         return;
       }
-      const saved = await upsertUserDataset(req.authUser!.id, dataset);
+      const quota = await checkWorkspaceQuota({
+        userId,
+        kind: 'dataset',
+        itemId: dataset.id,
+        itemBytes: Buffer.byteLength(JSON.stringify(dataset), 'utf8'),
+      });
+      if (!quota.ok) {
+        res.status(413).json({ error: quota.error });
+        return;
+      }
+      const saved = await upsertUserDataset(userId, dataset);
       if (!saved) {
         res
           .status(409)
@@ -1354,51 +1526,133 @@ async function startServer() {
     '/api/discover',
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
-      try {
-      const {
-        query,
-        africaFirst = false,
-        includeOpenAlex = true,
-        includeCrossref = true,
-        includeArxiv = true,
-        includeWebGrounding = true,
-        multilingual = false,
-        languages = ['en', 'fr', 'pt', 'ar'],
-        maxResults = 18,
-      } = req.body as {
-        query?: string;
-        africaFirst?: boolean;
-        includeOpenAlex?: boolean;
-        includeCrossref?: boolean;
-        includeArxiv?: boolean;
-        includeWebGrounding?: boolean;
-        multilingual?: boolean;
-        languages?: Array<'en' | 'fr' | 'pt' | 'ar'>;
-        maxResults?: number;
-      };
-
-      if (!query || !query.trim()) {
-        res.status(400).json({ error: 'A search query is required.' });
+      const user = req.authUser!;
+      if (!(await enforceRateLimit(req, res, `discover:${user.id}`, 30, 900_000))) {
         return;
       }
+      let reservationId: string | null = null;
+      let settled = false;
+      try {
+        const {
+          query,
+          africaFirst = false,
+          includeOpenAlex = true,
+          includeCrossref = true,
+          includeArxiv = true,
+          includeWebGrounding = true,
+          multilingual = false,
+          languages = ['en', 'fr', 'pt', 'ar'],
+          maxResults = 18,
+        } = (req.body || {}) as {
+          query?: string;
+          africaFirst?: boolean;
+          includeOpenAlex?: boolean;
+          includeCrossref?: boolean;
+          includeArxiv?: boolean;
+          includeWebGrounding?: boolean;
+          multilingual?: boolean;
+          languages?: Array<'en' | 'fr' | 'pt' | 'ar'>;
+          maxResults?: number;
+        };
 
-      const result = await federatedDiscover({
-        queries: [query.trim()],
-        africaFirst,
-        includeOpenAlex,
-        includeCrossref,
-        includeArxiv,
-        includeWebGrounding,
-        multilingual,
-        languages,
-        maxResults,
-      });
+        if (!query || typeof query !== 'string' || !query.trim()) {
+          res.status(400).json({ error: 'A search query is required.' });
+          return;
+        }
 
-      res.json(result);
-    } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message });
-    }
+        const safeLangs: Array<'en' | 'fr' | 'pt' | 'ar'> = Array.isArray(
+          languages
+        )
+          ? languages.filter(
+              (l): l is 'en' | 'fr' | 'pt' | 'ar' =>
+                l === 'en' || l === 'fr' || l === 'pt' || l === 'ar'
+            )
+          : ['en'];
+        if (safeLangs.length === 0) safeLangs.push('en');
+        const nonEnLangs = multilingual
+          ? safeLangs.filter((l) => l === 'fr' || l === 'pt' || l === 'ar')
+          : [];
+        const mayUseAi = Boolean(includeWebGrounding) || nonEnLangs.length > 0;
+        const refId = `disc_${crypto.randomBytes(6).toString('hex')}`;
+
+        if (mayUseAi) {
+          if (!ensureSchemaReady(res)) return;
+          const reservation = await reserveEndpointTokens({
+            userId: user.id,
+            accessTier: user.accessTier,
+            amount: ENDPOINT_TOKEN_COSTS.discoverAi,
+            kind: 'discover_ai',
+            referenceId: refId,
+          });
+          if (!reservation.ok) {
+            if (reservation.reason === 'CONCURRENT_LIMIT') {
+              res.status(429).json({
+                code: 'CONCURRENT_RUN_LIMIT',
+                error: 'Too many AI discovery searches are running concurrently.',
+              });
+              return;
+            }
+            res.status(402).json({
+              code: 'INSUFFICIENT_TOKENS',
+              error: `Insufficient token balance (${reservation.tokenBalance.toLocaleString()} tokens). AI-assisted discovery requires ${ENDPOINT_TOKEN_COSTS.discoverAi} tokens.`,
+              tokenBalance: reservation.tokenBalance,
+            });
+            return;
+          }
+          reservationId = reservation.reservationId;
+        }
+
+        const result = await federatedDiscover({
+          queries: [query.trim()],
+          africaFirst: Boolean(africaFirst),
+          includeOpenAlex: Boolean(includeOpenAlex),
+          includeCrossref: Boolean(includeCrossref),
+          includeArxiv: Boolean(includeArxiv),
+          includeWebGrounding: Boolean(includeWebGrounding),
+          multilingual: Boolean(multilingual),
+          languages: safeLangs,
+          maxResults: Math.max(1, Math.min(30, Number(maxResults) || 18)),
+        });
+
+        let billing: { tokenCost?: number; tokenBalance?: number } = {};
+        if (reservationId) {
+          const actualCost =
+            result.modelCalls > 0 ? ENDPOINT_TOKEN_COSTS.discoverAi : 0;
+          const settlement = await settleEndpointTokens({
+            reservationId,
+            actualCost,
+            referenceId: refId,
+            description:
+              actualCost > 0
+                ? `AI-assisted discovery: "${query.trim().slice(0, 80)}"`
+                : 'Released discovery reservation (no AI call)',
+          });
+          settled = true;
+          billing = {
+            tokenCost: settlement.tokenCost,
+            tokenBalance: settlement.exempt ? undefined : settlement.tokenBalance,
+          };
+        }
+
+        res.json({
+          sources: result.sources,
+          briefingNotes: result.briefingNotes,
+          translatedQueries: result.translatedQueries,
+          ...billing,
+        });
+      } catch (err) {
+        const formatted = formatGeminiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        if (reservationId && !settled) {
+          await settleEndpointTokens({
+            reservationId,
+            actualCost: 0,
+            referenceId: 'disc_refund',
+            description: 'Refunded failed discovery reservation',
+          }).catch(() => {});
+        }
+      }
     })
   );
 
@@ -1407,77 +1661,216 @@ async function startServer() {
     '/api/gaps/discover',
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const user = req.authUser!;
+      if (!(await enforceRateLimit(req, res, `gaps:${user.id}`, 20, 900_000))) {
+        return;
+      }
+      if (!ensureSchemaReady(res)) return;
+      let reservationId: string | null = null;
+      let settled = false;
       try {
-        const { query, africaFirst = true } = req.body as {
+        const { query, africaFirst = true } = (req.body || {}) as {
           query?: string;
           africaFirst?: boolean;
         };
-        if (!query || !query.trim()) {
+        if (!query || typeof query !== 'string' || !query.trim()) {
           res.status(400).json({ error: 'A research topic query is required.' });
           return;
         }
+        const refId = `gap_${crypto.randomBytes(6).toString('hex')}`;
+        const reservation = await reserveEndpointTokens({
+          userId: user.id,
+          accessTier: user.accessTier,
+          amount: ENDPOINT_TOKEN_COSTS.gapDiscovery,
+          kind: 'gap_discovery',
+          referenceId: refId,
+        });
+        if (!reservation.ok) {
+          res
+            .status(reservation.reason === 'CONCURRENT_LIMIT' ? 429 : 402)
+            .json({
+              code:
+                reservation.reason === 'CONCURRENT_LIMIT'
+                  ? 'CONCURRENT_RUN_LIMIT'
+                  : 'INSUFFICIENT_TOKENS',
+              error:
+                reservation.reason === 'CONCURRENT_LIMIT'
+                  ? 'Too many gap discovery requests are running concurrently.'
+                  : `Insufficient token balance (${reservation.tokenBalance.toLocaleString()} tokens). Gap discovery requires ${ENDPOINT_TOKEN_COSTS.gapDiscovery} tokens.`,
+              tokenBalance: reservation.tokenBalance,
+            });
+          return;
+        }
+        reservationId = reservation.reservationId;
+
         const discovered = await federatedDiscover({
           queries: [query.trim()],
-          africaFirst,
+          africaFirst: Boolean(africaFirst),
           includeOpenAlex: true,
           includeCrossref: true,
           includeArxiv: true,
           includeWebGrounding: false,
           maxResults: 14,
         });
-        const candidateGaps = await detectCandidateGaps(
-          query.trim(),
-          discovered.sources
-        );
+
+        let modelCalled = false;
+        const candidateGaps =
+          discovered.sources.length > 0
+            ? await detectCandidateGaps(query.trim(), discovered.sources, () => {
+                modelCalled = true;
+              })
+            : [];
+
+        const actualCost = modelCalled ? ENDPOINT_TOKEN_COSTS.gapDiscovery : 0;
+        const settlement = await settleEndpointTokens({
+          reservationId,
+          actualCost,
+          referenceId: refId,
+          description:
+            actualCost > 0
+              ? `Candidate gap discovery: "${query.trim().slice(0, 80)}"`
+              : 'Released gap discovery reservation (no sources retrieved)',
+        });
+        settled = true;
+
         res.json({
           sources: discovered.sources,
           candidateGaps,
+          tokenCost: settlement.tokenCost,
+          ...(settlement.exempt ? {} : { tokenBalance: settlement.tokenBalance }),
         });
       } catch (err) {
         const formatted = formatGeminiError(err);
         res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        if (reservationId && !settled) {
+          await settleEndpointTokens({
+            reservationId,
+            actualCost: 0,
+            referenceId: 'gap_refund',
+            description: 'Refunded failed gap discovery reservation',
+          }).catch(() => {});
+        }
       }
     })
   );
 
-  // African Intelligence Observatory (54 Countries Live World Bank + OpenAlex)
+  // African Intelligence Observatory (54 Countries Live World Bank + OpenAlex + optional AI brief)
   app.post(
     '/api/observatory/country',
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const user = req.authUser!;
+      if (
+        !(await enforceRateLimit(req, res, `obs_country:${user.id}`, 40, 900_000))
+      ) {
+        return;
+      }
+      let reservationId: string | null = null;
+      let settled = false;
       try {
-        const { iso3, includeBrief = false } = req.body as {
+        const { iso3, includeBrief = false } = (req.body || {}) as {
           iso3?: string;
           includeBrief?: boolean;
         };
         const country = AFRICAN_COUNTRIES.find(
-          (c) => c.iso3.toUpperCase() === (iso3 || '').toUpperCase()
+          (c) => c.iso3.toUpperCase() === String(iso3 || '').toUpperCase()
         );
         if (!country) {
           res.status(404).json({ error: 'African country ISO3 code not found.' });
           return;
         }
-        const profile = await getCountryObservatoryProfile(country, includeBrief);
+        const refId = `obs_${country.iso3}_${crypto.randomBytes(4).toString('hex')}`;
+        if (includeBrief) {
+          if (!ensureSchemaReady(res)) return;
+          const reservation = await reserveEndpointTokens({
+            userId: user.id,
+            accessTier: user.accessTier,
+            amount: ENDPOINT_TOKEN_COSTS.observatoryBrief,
+            kind: 'observatory_brief',
+            referenceId: refId,
+          });
+          if (!reservation.ok) {
+            res
+              .status(reservation.reason === 'CONCURRENT_LIMIT' ? 429 : 402)
+              .json({
+                code:
+                  reservation.reason === 'CONCURRENT_LIMIT'
+                    ? 'CONCURRENT_RUN_LIMIT'
+                    : 'INSUFFICIENT_TOKENS',
+                error:
+                  reservation.reason === 'CONCURRENT_LIMIT'
+                    ? 'Too many country intelligence briefs are generating concurrently.'
+                    : `Insufficient token balance (${reservation.tokenBalance.toLocaleString()} tokens). Country AI briefs require ${ENDPOINT_TOKEN_COSTS.observatoryBrief} tokens.`,
+                tokenBalance: reservation.tokenBalance,
+              });
+            return;
+          }
+          reservationId = reservation.reservationId;
+        }
+
+        const profile = await getCountryObservatoryProfile(
+          country,
+          Boolean(includeBrief)
+        );
+
+        if (reservationId) {
+          const actualCost = profile.intelligenceBrief
+            ? ENDPOINT_TOKEN_COSTS.observatoryBrief
+            : 0;
+          const settlement = await settleEndpointTokens({
+            reservationId,
+            actualCost,
+            referenceId: refId,
+            description:
+              actualCost > 0
+                ? `Observatory AI brief: ${country.name}`
+                : 'Refunded observatory brief (generation unavailable)',
+          });
+          settled = true;
+          res.json({
+            ...profile,
+            tokenCost: settlement.tokenCost,
+            ...(settlement.exempt ? {} : { tokenBalance: settlement.tokenBalance }),
+          });
+          return;
+        }
+
         res.json(profile);
       } catch (err) {
         const formatted = formatGeminiError(err);
         res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        if (reservationId && !settled) {
+          await settleEndpointTokens({
+            reservationId,
+            actualCost: 0,
+            referenceId: 'obs_refund',
+            description: 'Refunded failed observatory brief reservation',
+          }).catch(() => {});
+        }
       }
     })
   );
 
-  // African Intelligence Observatory Multi-Country Comparison
+  // African Intelligence Observatory Multi-Country Comparison (World Bank + OpenAlex only)
   app.post(
     '/api/observatory/compare',
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const user = req.authUser!;
+      if (
+        !(await enforceRateLimit(req, res, `obs_compare:${user.id}`, 30, 900_000))
+      ) {
+        return;
+      }
       try {
-        const { iso3List } = req.body as { iso3List?: string[] };
-        const selected = (iso3List || [])
+        const { iso3List } = (req.body || {}) as { iso3List?: string[] };
+        const selected = (Array.isArray(iso3List) ? iso3List : [])
           .slice(0, 3)
           .map((code) =>
             AFRICAN_COUNTRIES.find(
-              (c) => c.iso3.toUpperCase() === code.toUpperCase()
+              (c) => c.iso3.toUpperCase() === String(code || '').toUpperCase()
             )
           )
           .filter((c): c is NonNullable<typeof c> => Boolean(c));
@@ -1498,139 +1891,260 @@ async function startServer() {
     })
   );
 
-  // Document Ingestion & RAG Chunking
+  // Document Ingestion & RAG Chunking (5 MB upload body limit)
   app.post(
     '/api/library/ingest',
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const user = req.authUser!;
+      if (!(await enforceRateLimit(req, res, `ingest:${user.id}`, 20, 900_000))) {
+        return;
+      }
+      let reservationId: string | null = null;
+      let settled = false;
       try {
-      const {
-        title,
-        fileName,
-        mimeType,
-        collection = 'Institutional Repository',
-        textContent,
-        base64Content,
-      } = req.body as {
-        title?: string;
-        fileName?: string;
-        mimeType?: string;
-        collection?: string;
-        textContent?: string;
-        base64Content?: string;
-      };
+        const {
+          title,
+          fileName,
+          mimeType,
+          collection = 'Institutional Repository',
+          textContent,
+          base64Content,
+        } = (req.body || {}) as {
+          title?: string;
+          fileName?: string;
+          mimeType?: string;
+          collection?: string;
+          textContent?: string;
+          base64Content?: string;
+        };
 
-      let extractedText = (textContent || '').trim();
+        let extractedText = typeof textContent === 'string' ? textContent.trim() : '';
+        if (extractedText.length > MAX_DOCUMENT_RAW_TEXT_CHARS) {
+          res.status(413).json({
+            error: `Document text exceeds the ${MAX_DOCUMENT_RAW_TEXT_CHARS.toLocaleString()}-character limit.`,
+          });
+          return;
+        }
 
-      if (!extractedText && base64Content && mimeType === 'application/pdf') {
-        const ai = getGeminiClient();
-        const response = await withRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: 'application/pdf',
-                    data: base64Content,
-                  },
-                },
-                {
-                  text: 'Extract the complete readable text, section headings, and key tables from this PDF document verbatim without summarizing or omitting factual details.',
-                },
-              ],
-            },
-          })
-        );
-        extractedText = (response.text || '').trim();
-      }
-
-      if (!extractedText) {
-        res.status(400).json({
-          error: 'Could not extract readable text from the submitted file.',
+        const docId = `doc_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        const preQuota = await checkWorkspaceQuota({
+          userId: user.id,
+          kind: 'document',
+          itemId: docId,
+          itemBytes: extractedText
+            ? Buffer.byteLength(extractedText, 'utf8') + 4096
+            : 4096,
         });
-        return;
+        if (!preQuota.ok) {
+          res.status(413).json({ error: preQuota.error });
+          return;
+        }
+
+        const needsPdfAi =
+          !extractedText &&
+          typeof base64Content === 'string' &&
+          base64Content.trim().length > 0 &&
+          mimeType === 'application/pdf';
+
+        if (needsPdfAi) {
+          if (!ensureSchemaReady(res)) return;
+          const reservation = await reserveEndpointTokens({
+            userId: user.id,
+            accessTier: user.accessTier,
+            amount: ENDPOINT_TOKEN_COSTS.libraryPdfIngest,
+            kind: 'library_pdf_ingest',
+            referenceId: docId,
+          });
+          if (!reservation.ok) {
+            res
+              .status(reservation.reason === 'CONCURRENT_LIMIT' ? 429 : 402)
+              .json({
+                code:
+                  reservation.reason === 'CONCURRENT_LIMIT'
+                    ? 'CONCURRENT_RUN_LIMIT'
+                    : 'INSUFFICIENT_TOKENS',
+                error:
+                  reservation.reason === 'CONCURRENT_LIMIT'
+                    ? 'Too many PDF ingestions are running concurrently.'
+                    : `Insufficient token balance (${reservation.tokenBalance.toLocaleString()} tokens). PDF text extraction requires ${ENDPOINT_TOKEN_COSTS.libraryPdfIngest} tokens.`,
+                tokenBalance: reservation.tokenBalance,
+              });
+            return;
+          }
+          reservationId = reservation.reservationId;
+
+          const ai = getGeminiClient();
+          const response = await withRetry(() =>
+            ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'application/pdf',
+                      data: base64Content!.trim(),
+                    },
+                  },
+                  {
+                    text: 'Extract the complete readable text, section headings, and key tables from this PDF document verbatim without summarizing or omitting factual details.',
+                  },
+                ],
+              },
+            })
+          );
+          extractedText = (response.text || '').trim();
+        }
+
+        if (!extractedText) {
+          res.status(400).json({
+            error: 'Could not extract readable text from the submitted file.',
+          });
+          return;
+        }
+
+        let billing: { tokenCost?: number; tokenBalance?: number } = {};
+        if (reservationId) {
+          const settlement = await settleEndpointTokens({
+            reservationId,
+            actualCost: ENDPOINT_TOKEN_COSTS.libraryPdfIngest,
+            referenceId: docId,
+            description: `PDF text extraction: "${(title || fileName || 'Document').slice(0, 80)}"`,
+          });
+          settled = true;
+          billing = {
+            tokenCost: settlement.tokenCost,
+            ...(settlement.exempt ? {} : { tokenBalance: settlement.tokenBalance }),
+          };
+        }
+
+        if (extractedText.length > MAX_DOCUMENT_RAW_TEXT_CHARS) {
+          res.status(413).json({
+            error: `Extracted document text exceeds the ${MAX_DOCUMENT_RAW_TEXT_CHARS.toLocaleString()}-character limit.`,
+            ...billing,
+          });
+          return;
+        }
+
+        const chunks = chunkDocumentText(extractedText, 900, 150);
+        const wordCount = extractedText.split(/\s+/).filter(Boolean).length;
+
+        const doc: LibraryDocument = {
+          id: docId,
+          title: (title || fileName || 'Untitled Document').replace(/\.[^.]+$/, ''),
+          fileName: fileName || 'document.txt',
+          mimeType: mimeType || 'text/plain',
+          uploadedAt: new Date().toISOString(),
+          collection,
+          wordCount,
+          chunkCount: chunks.length,
+          chunks,
+          rawText: extractedText,
+        };
+
+        const postQuota = await checkWorkspaceQuota({
+          userId: user.id,
+          kind: 'document',
+          itemId: doc.id,
+          itemBytes: Buffer.byteLength(JSON.stringify(doc), 'utf8'),
+        });
+        if (!postQuota.ok) {
+          res.status(413).json({ error: postQuota.error, ...billing });
+          return;
+        }
+
+        const saved = await upsertUserDocument(user.id, doc);
+        if (!saved) {
+          res
+            .status(409)
+            .json({ error: 'Resource ID belongs to another workspace.', ...billing });
+          return;
+        }
+        res.json({ document: doc, ...billing });
+      } catch (err) {
+        const formatted = formatGeminiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        if (reservationId && !settled) {
+          await settleEndpointTokens({
+            reservationId,
+            actualCost: 0,
+            referenceId: 'ingest_refund',
+            description: 'Refunded failed PDF extraction reservation',
+          }).catch(() => {});
+        }
       }
-
-      const chunks = chunkDocumentText(extractedText, 900, 150);
-      const wordCount = extractedText.split(/\s+/).filter(Boolean).length;
-
-      const doc: LibraryDocument = {
-        id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        title: (title || fileName || 'Untitled Document').replace(/\.[^.]+$/, ''),
-        fileName: fileName || 'document.txt',
-        mimeType: mimeType || 'text/plain',
-        uploadedAt: new Date().toISOString(),
-        collection,
-        wordCount,
-        chunkCount: chunks.length,
-        chunks,
-        rawText: extractedText,
-      };
-
-      const saved = await upsertUserDocument(req.authUser!.id, doc);
-      if (!saved) {
-        res
-          .status(409)
-          .json({ error: 'Resource ID belongs to another workspace.' });
-        return;
-      }
-      res.json({ document: doc });
-    } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message });
-    }
     })
   );
 
-  // Autonomous Research Council Stream
+  // Autonomous Research Council Stream (atomic reservation + server-measured settlement)
   app.post(
     '/api/research/stream',
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
-      const userId = req.authUser!.id;
+      const user = req.authUser!;
+      const userId = user.id;
+      if (!(await enforceRateLimit(req, res, `research:${userId}`, 15, 900_000))) {
+        return;
+      }
+      if (!ensureSchemaReady(res)) return;
+
       const {
         id,
         question,
         methodology = 'deep_research',
         africaFirst = true,
         multilingual = false,
-        libraryDocuments,
-      } = req.body as {
+      } = (req.body || {}) as {
         id?: string;
         question?: string;
         methodology?: ResearchMethodology;
         africaFirst?: boolean;
         multilingual?: boolean;
-        libraryDocuments?: LibraryDocument[];
       };
 
-      if (!question || !question.trim()) {
+      if (!question || typeof question !== 'string' || !question.trim()) {
         res.status(400).json({ error: 'Research question is required.' });
         return;
       }
 
-      if (req.authUser!.accessTier !== 'administrator') {
-        const estimate = estimateResearchTokenCost({
-          methodology,
-          africaFirst,
-          multilingual,
-        });
-        if (req.authUser!.tokenBalance < estimate.min) {
-          res.status(402).json({
-            code: 'INSUFFICIENT_TOKENS',
-            error: `Insufficient token balance (${req.authUser!.tokenBalance.toLocaleString()} tokens). ${estimate.levelLabel} requires ${estimate.min}–${estimate.max} tokens. Top up at $3 per 1M tokens to continue.`,
-            tokenBalance: req.authUser!.tokenBalance,
-            requiredMinTokens: estimate.min,
+      const runId =
+        typeof id === 'string' && id.trim() && id.trim().length <= 80
+          ? id.trim()
+          : `res_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+      const reservation = await reserveTokensForRun({
+        userId,
+        accessTier: user.accessTier,
+        referenceId: runId,
+      });
+
+      if (!reservation.ok) {
+        if (reservation.reason === 'CONCURRENT_LIMIT') {
+          res.status(429).json({
+            code: 'CONCURRENT_RUN_LIMIT',
+            error:
+              'You already have the maximum number of research runs in progress. Wait for an active run to finish before starting another.',
           });
           return;
         }
+        res.status(402).json({
+          code: 'INSUFFICIENT_TOKENS',
+          error: `Insufficient token balance (${reservation.tokenBalance.toLocaleString()} tokens). Starting a research run reserves ${MAX_RESEARCH_TOKENS} tokens upfront and settles to the actual server work completed (10–${MAX_RESEARCH_TOKENS} tokens).`,
+          tokenBalance: reservation.tokenBalance,
+          requiredMinTokens: MAX_RESEARCH_TOKENS,
+        });
+        return;
       }
 
-      const effectiveLibraryDocs =
-        Array.isArray(libraryDocuments) && libraryDocuments.length > 0
-          ? libraryDocuments
-          : await listUserDocuments(userId);
+      const usage = {
+        modelCalls: 0,
+        webGroundingUsed: false,
+        multilingualUsed: false,
+      };
+      let settled = false;
+
+      const effectiveLibraryDocs = await listUserDocuments(userId);
 
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
@@ -1638,7 +2152,9 @@ async function startServer() {
       res.flushHeaders?.();
 
       const sendEvent = (payload: unknown) => {
-        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        if (!res.writableEnded && !res.destroyed) {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        }
       };
 
       const captured: {
@@ -1652,11 +2168,11 @@ async function startServer() {
       try {
         await runAutonomousResearchPipeline(
           {
-            id: id || `res_${Date.now()}`,
+            id: runId,
             question: question.trim(),
             methodology,
-            africaFirst,
-            multilingual,
+            africaFirst: Boolean(africaFirst),
+            multilingual: Boolean(multilingual),
             libraryDocuments: effectiveLibraryDocs,
           },
           (event) => {
@@ -1669,38 +2185,87 @@ async function startServer() {
               return;
             }
             sendEvent(event);
+          },
+          (delta) => {
+            if (delta.modelCalls) usage.modelCalls += delta.modelCalls;
+            if (delta.webGroundingUsed) usage.webGroundingUsed = true;
+            if (delta.multilingualUsed) usage.multilingualUsed = true;
           }
         );
 
         if (captured.event) {
           const dossier = captured.event.dossier;
-          const charge = await chargeCompletedResearchTokens({
-            userId,
-            accessTier: req.authUser!.accessTier,
-            methodology,
-            africaFirst,
-            multilingual,
-            dossier,
+          const priced = calculateCompletedResearchTokenCost({
+            modelCalls: usage.modelCalls,
+            sourceCount: dossier.sources?.length || 0,
+            claimCount: dossier.claims?.length || 0,
+            sectionCount: dossier.sections?.length || 0,
+            webGroundingUsed: usage.webGroundingUsed,
+            multilingualUsed: usage.multilingualUsed,
           });
-          dossier.tokenCost = charge.tokenCost;
-          dossier.tokenLevelLabel = charge.levelLabel;
-          const saved = await upsertUserDossier(userId, dossier);
-          if (!saved) {
-            dossier.id = `res_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-            await upsertUserDossier(userId, dossier);
+          const description = `${priced.levelLabel}: "${dossier.question.slice(0, 80)}${
+            dossier.question.length > 80 ? '...' : ''
+          }"`;
+          const settlement = await settleTokensForRun({
+            reservationId: reservation.reservationId,
+            actualCost: priced.cost,
+            referenceId: dossier.id,
+            description,
+          });
+          settled = true;
+
+          dossier.tokenCost = settlement.tokenCost;
+          dossier.tokenLevelLabel = priced.levelLabel;
+
+          let quotaWarning: string | undefined;
+          const quota = await checkWorkspaceQuota({
+            userId,
+            kind: 'dossier',
+            itemId: dossier.id,
+            itemBytes: Buffer.byteLength(JSON.stringify(dossier), 'utf8'),
+          });
+          if (quota.ok) {
+            const saved = await upsertUserDossier(userId, dossier);
+            if (!saved) {
+              dossier.id = `res_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+              await upsertUserDossier(userId, dossier);
+            }
+          } else {
+            quotaWarning = quota.error;
           }
+
           sendEvent({
             ...captured.event,
             dossier,
-            tokenCost: charge.tokenCost,
-            tokenBalance: charge.tokenBalance,
+            tokenCost: settlement.tokenCost,
+            tokenBalance: settlement.exempt ? 0 : settlement.tokenBalance,
+            ...(quotaWarning ? { quotaWarning } : {}),
           });
         }
       } catch (err) {
         const formatted = formatGeminiError(err);
         sendEvent({ type: 'error', message: formatted.message });
       } finally {
-        res.end();
+        if (!settled) {
+          const partialCost = calculatePartialFailedResearchCost(usage.modelCalls);
+          await settleTokensForRun({
+            reservationId: reservation.reservationId,
+            actualCost: partialCost,
+            referenceId: runId,
+            description:
+              partialCost > 0
+                ? 'Partial research run charge (did not complete)'
+                : 'Released research reservation (no model calls)',
+          }).catch((e) => {
+            console.error(
+              'Failed to settle research reservation:',
+              e instanceof Error ? e.message : String(e)
+            );
+          });
+        }
+        if (!res.writableEnded) {
+          res.end();
+        }
       }
     })
   );
@@ -1710,12 +2275,45 @@ async function startServer() {
     '/api/datalab/analyze',
     requireAuth,
     asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const user = req.authUser!;
+      if (!(await enforceRateLimit(req, res, `datalab:${user.id}`, 20, 900_000))) {
+        return;
+      }
+      if (!ensureSchemaReady(res)) return;
+      let reservationId: string | null = null;
+      let settled = false;
       try {
-        const { datasetName, summaryStats, question } = req.body as {
+        const { datasetName, summaryStats, question } = (req.body || {}) as {
           datasetName?: string;
           summaryStats?: unknown;
           question?: string;
         };
+
+        const refId = `dlab_${crypto.randomBytes(6).toString('hex')}`;
+        const reservation = await reserveEndpointTokens({
+          userId: user.id,
+          accessTier: user.accessTier,
+          amount: ENDPOINT_TOKEN_COSTS.dataLabAnalyze,
+          kind: 'datalab_analyze',
+          referenceId: refId,
+        });
+        if (!reservation.ok) {
+          res
+            .status(reservation.reason === 'CONCURRENT_LIMIT' ? 429 : 402)
+            .json({
+              code:
+                reservation.reason === 'CONCURRENT_LIMIT'
+                  ? 'CONCURRENT_RUN_LIMIT'
+                  : 'INSUFFICIENT_TOKENS',
+              error:
+                reservation.reason === 'CONCURRENT_LIMIT'
+                  ? 'Too many Data Lab analyses are running concurrently.'
+                  : `Insufficient token balance (${reservation.tokenBalance.toLocaleString()} tokens). Data Lab AI analysis requires ${ENDPOINT_TOKEN_COSTS.dataLabAnalyze} tokens.`,
+              tokenBalance: reservation.tokenBalance,
+            });
+          return;
+        }
+        reservationId = reservation.reservationId;
 
         const ai = getGeminiClient();
         const response = await withRetry(() =>
@@ -1734,10 +2332,31 @@ Provide:
           })
         );
 
-        res.json({ analysis: response.text || '' });
+        const settlement = await settleEndpointTokens({
+          reservationId,
+          actualCost: ENDPOINT_TOKEN_COSTS.dataLabAnalyze,
+          referenceId: refId,
+          description: `Data Lab analysis: "${String(datasetName || 'Dataset').slice(0, 80)}"`,
+        });
+        settled = true;
+
+        res.json({
+          analysis: response.text || '',
+          tokenCost: settlement.tokenCost,
+          ...(settlement.exempt ? {} : { tokenBalance: settlement.tokenBalance }),
+        });
       } catch (err) {
         const formatted = formatGeminiError(err);
         res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        if (reservationId && !settled) {
+          await settleEndpointTokens({
+            reservationId,
+            actualCost: 0,
+            referenceId: 'dlab_refund',
+            description: 'Refunded failed Data Lab analysis reservation',
+          }).catch(() => {});
+        }
       }
     })
   );
@@ -1776,28 +2395,75 @@ Provide:
         typeof (err as { code?: unknown }).code === 'string'
           ? (err as { code: string }).code
           : 'none';
-      console.error(`API request error (${errName}, code=${errCode})`);
-      res.status(500).json({ error: 'An unexpected server error occurred.' });
+      const ref = `err_${crypto.randomBytes(4).toString('hex')}`;
+      console.error(`[SILACIA ${ref}] API request error (${errName}, code=${errCode})`);
+      if (
+        errName === 'DatabaseError' &&
+        (errCode === 'PGRST202' || errCode === '42P01' || errCode === '42703')
+      ) {
+        res.status(503).json({
+          error: `Service setup is incomplete. Please try again shortly (ref: ${ref}).`,
+        });
+        return;
+      }
+      res
+        .status(500)
+        .json({ error: `An unexpected server error occurred (ref: ${ref}).` });
     }
   );
 
-  const distPath = path.resolve(process.cwd(), 'dist');
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else if (fs.existsSync(distPath)) {
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+  if (options.includeFrontend !== false) {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
   }
 
+  return app;
+}
+
+async function startServer() {
+  assertSessionSecretReady();
+  const schema = await verifyDatabaseSchema();
+  if (!schema.ready) {
+    console.error('====================================================================');
+    console.error('[SILACIA] DATABASE SCHEMA CHECK FAILED — missing required objects:');
+    for (const item of schema.missing) {
+      console.error(`  - ${item}`);
+    }
+    console.error(
+      'Run supabase/migrations/20261218_security_hardening.sql in the Supabase SQL Editor.'
+    );
+    console.error('Metered API routes will fail closed (503) until applied.');
+    console.error('====================================================================');
+  }
+
+  const PORT = Number(process.env.PORT || 3000);
+  const app = await createApp({
+    includeFrontend: true,
+    schemaReady: schema.ready,
+  });
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SILACIA listening on http://localhost:${PORT}`);
   });
 }
 
-startServer();
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+) {
+  startServer().catch((err) => {
+    console.error('[SILACIA] Fatal startup error:', err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

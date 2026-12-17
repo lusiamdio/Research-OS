@@ -6,7 +6,7 @@ function getResendApiKey(): string {
   return (process.env.RESEND_API_KEY || '').trim();
 }
 
-function getEmailFrom(): string {
+export function getEmailFrom(): string {
   const configured = (process.env.EMAIL_FROM || '').trim();
   return configured || DEFAULT_EMAIL_FROM;
 }
@@ -150,6 +150,37 @@ export async function sendPasswordResetEmail(params: {
         <p style="margin: 20px 0;"><a href="${safeUrl}" style="display: inline-block; background: #101D32; color: #F5F6F8; text-decoration: none; font-size: 14px; font-weight: 600; padding: 12px 20px; border-radius: 8px;">Reset Password</a></p>
         <p style="font-size: 12px; line-height: 1.6; color: #64748B;">Or paste this recovery token manually: <code style="background: #F5F6F8; padding: 2px 6px; border-radius: 4px; color: #101D32;">${safeToken}</code></p>
         <p style="font-size: 12px; line-height: 1.6; color: #64748B;">If you did not request this reset, you can safely ignore this email.</p>
+      </div>
+    `.trim(),
+  });
+}
+
+export async function sendTestEmail(params: {
+  to: string;
+  fullName: string;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const safeName = escapeHtml(params.fullName.trim() || 'Administrator');
+  const safeFrom = escapeHtml(getEmailFrom());
+  const sentAt = new Date().toISOString();
+  return sendResendEmail({
+    to: params.to,
+    subject: 'SILACIA test email — delivery confirmed',
+    text: [
+      `Hello ${params.fullName.trim() || 'Administrator'},`,
+      '',
+      'This is a test message sent from the SILACIA Admin Console.',
+      `Sender: ${getEmailFrom()}`,
+      `Sent at: ${sentAt}`,
+      '',
+      'If you received this email, transactional delivery is working and you can safely enforce MFA policies.',
+    ].join('\n'),
+    html: `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #101D32; max-width: 520px; margin: 0 auto; padding: 24px;">
+        <p style="font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #4776A8; font-weight: 600; margin: 0 0 12px;">SILACIA Identity</p>
+        <h1 style="font-size: 20px; margin: 0 0 12px;">Email delivery confirmed</h1>
+        <p style="font-size: 14px; line-height: 1.6; color: #334155;">Hello ${safeName},</p>
+        <p style="font-size: 14px; line-height: 1.6; color: #334155;">This test message was sent from the SILACIA Admin Console using <strong>${safeFrom}</strong> at ${escapeHtml(sentAt)}.</p>
+        <p style="font-size: 13px; line-height: 1.6; color: #475569;">Transactional email delivery is active. You can now safely require email MFA for institutional accounts.</p>
       </div>
     `.trim(),
   });

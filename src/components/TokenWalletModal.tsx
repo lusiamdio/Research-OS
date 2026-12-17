@@ -16,6 +16,7 @@ import {
   USD_PER_MILLION_TOKENS,
   WELCOME_FREE_TOKENS,
 } from '../utils/tokenPricing';
+import { apiFetch } from '../utils/api';
 
 export interface CheckoutReturnState {
   status: 'success' | 'cancelled';
@@ -32,7 +33,6 @@ interface PendingCheckoutSession {
 
 interface TokenWalletModalProps {
   isOpen: boolean;
-  sessionToken: string;
   currentUser: UserProfile;
   checkoutReturn?: CheckoutReturnState | null;
   onClearCheckoutReturn?: () => void;
@@ -71,7 +71,6 @@ function formatUsdFromCents(cents: number): string {
 
 export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
   isOpen,
-  sessionToken,
   currentUser,
   checkoutReturn = null,
   onClearCheckoutReturn,
@@ -100,16 +99,10 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
   const verifyInFlightRef = useRef(false);
 
   const loadWallet = useCallback(async () => {
-    if (!sessionToken) return;
+    if (!currentUser?.id) return;
     setLoadingWallet(true);
     try {
-      const res = await fetch('/api/tokens/wallet', {
-        credentials: 'include',
-        headers: {
-          Authorization: `Bearer ${sessionToken}`,
-          'X-Requested-With': 'SILACIA-App',
-        },
-      });
+      const res = await apiFetch('/api/tokens/wallet');
       const json = (await res.json()) as {
         error?: string;
         tokenBalance?: number;
@@ -133,11 +126,11 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
     } finally {
       setLoadingWallet(false);
     }
-  }, [sessionToken]);
+  }, [currentUser?.id]);
 
   const verifyCheckoutSession = useCallback(
     async (sessionId: string, options?: { silentPending?: boolean }) => {
-      if (!sessionToken || !sessionId || verifyInFlightRef.current) return;
+      if (!currentUser?.id || !sessionId || verifyInFlightRef.current) return;
       verifyInFlightRef.current = true;
       setVerifyingSession(true);
       if (!options?.silentPending) {
@@ -146,14 +139,9 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
       }
 
       try {
-        const res = await fetch('/api/tokens/checkout-session/verify', {
+        const res = await apiFetch('/api/tokens/checkout-session/verify', {
           method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${sessionToken}`,
-            'X-Requested-With': 'SILACIA-App',
-          },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sessionId }),
         });
         const json = (await res.json()) as {
@@ -219,7 +207,7 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
         setVerifyingSession(false);
       }
     },
-    [sessionToken, loadWallet]
+    [currentUser?.id, loadWallet]
   );
 
   // Sync displayed balance when prop changes from completed research runs.
@@ -295,14 +283,9 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
     setReceiptNotice(null);
 
     try {
-      const res = await fetch('/api/tokens/checkout-session', {
+      const res = await apiFetch('/api/tokens/checkout-session', {
         method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-          'X-Requested-With': 'SILACIA-App',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ millions: parsedMillions }),
       });
       const json = (await res.json()) as {
@@ -369,8 +352,11 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Every new Individual &amp; Institutional account starts with{' '}
-              {WELCOME_FREE_TOKENS.toLocaleString()} free tokens. Completed
-              Command Centre investigations cost 10 to 100 tokens by depth.
+              {WELCOME_FREE_TOKENS.toLocaleString()} free tokens. Research runs
+              reserve 100 tokens upfront and settle to 10–100 tokens based on
+              server work completed (max 2 concurrent runs). AI-assisted
+              discovery, gap analysis, observatory briefs, and Data Lab analysis
+              cost 10 tokens; PDF text extraction costs 15 tokens.
             </p>
           </div>
           <button

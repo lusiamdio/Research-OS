@@ -38,6 +38,7 @@ import {
   parseWorkspaceUrl,
   type ParsedWorkspaceRoute,
 } from './utils/routing';
+import { apiFetch } from './utils/api';
 import { AuthGatewayView } from './components/AuthGatewayView';
 import { PlatformDocumentsView } from './components/PlatformDocumentsView';
 import { AdminConsoleView } from './components/AdminConsoleView';
@@ -55,7 +56,8 @@ import {
 } from './components/TokenWalletModal';
 
 const STORAGE_KEYS = {
-  theme: 'meridian_theme_v1',
+  theme: 'silacia_theme_v1',
+  legacyTheme: 'meridian_theme_v1',
   typography: 'research_os_typography_v1',
 };
 
@@ -144,7 +146,10 @@ export default function App() {
   const [menuOpen, setMenuOpen] = useState(true);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
-      return localStorage.getItem(STORAGE_KEYS.theme) === 'dark';
+      const saved =
+        localStorage.getItem(STORAGE_KEYS.theme) ||
+        localStorage.getItem(STORAGE_KEYS.legacyTheme);
+      return saved === 'dark';
     } catch {
       return false;
     }
@@ -166,18 +171,17 @@ export default function App() {
     })
   );
   const [checkingSession, setCheckingSession] = useState(true);
-  const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [platformPolicy, setPlatformPolicy] = useState<PlatformPolicyState>({
     requireInstitutionalMfa: false,
     allowSelfRegistration: true,
     enforceOrcidForPublish: false,
-    defaultDataResidency: 'Africa & EU Sovereign Isolation',
+    defaultDataResidency: 'Single-region (configured in Supabase & Cloud Run)',
   });
-  const [orcidEditorOpen, setOrcidEditorOpen] = useState(false);
-  const [orcidDraft, setOrcidDraft] = useState('');
   const [orcidLinking, setOrcidLinking] = useState(false);
   const [orcidLinkError, setOrcidLinkError] = useState<string | null>(null);
+  const orcidPopupRef = useRef<Window | null>(null);
+  const orcidPollRef = useRef<number | null>(null);
   const [mfaToggleError, setMfaToggleError] = useState<string | null>(null);
   const [restorationNotice, setRestorationNotice] = useState<string | null>(
     null
@@ -201,12 +205,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (
-      !checkoutReturn ||
-      !sessionToken ||
-      !currentUser ||
-      !currentUser.onboardingCompleted
-    ) {
+    if (!checkoutReturn || !currentUser || !currentUser.onboardingCompleted) {
       return;
     }
     if (currentUser.accessTier !== 'administrator') {
@@ -228,7 +227,7 @@ export default function App() {
     } catch {
       // ignore history error
     }
-  }, [checkoutReturn, sessionToken, currentUser]);
+  }, [checkoutReturn, currentUser]);
 
   const dossiersRef = useRef<ResearchDossier[]>(dossiers);
   dossiersRef.current = dossiers;
@@ -369,25 +368,14 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch('/api/auth/session', {
-          method: 'GET',
-          credentials: 'include',
-          headers: { 'X-Requested-With': 'SILACIA-App' },
-        });
+        const res = await apiFetch('/api/auth/session', { method: 'GET' });
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as {
           authenticated?: boolean;
-          token?: string;
           user?: UserProfile;
           policy?: PlatformPolicyState;
         };
-        if (
-          !cancelled &&
-          data.authenticated &&
-          data.token &&
-          data.user
-        ) {
-          setSessionToken(data.token);
+        if (!cancelled && data.authenticated && data.user) {
           setCurrentUser(data.user);
           if (data.policy) setPlatformPolicy(data.policy);
           const parsed = parseWorkspaceUrl(
@@ -431,11 +419,7 @@ export default function App() {
 
   const returnFromDocuments = useCallback(() => {
     setSkipIntroOnReturn(true);
-    if (
-      sessionToken &&
-      currentUser &&
-      currentUser.onboardingCompleted
-    ) {
+    if (currentUser && currentUser.onboardingCompleted) {
       const targetView =
         currentUser.accessTier === 'administrator'
           ? 'admin_console'
@@ -449,7 +433,7 @@ export default function App() {
     } catch {
       // ignore history error
     }
-  }, [sessionToken, currentUser, view]);
+  }, [currentUser, view]);
 
   // Listen to browser Back / Forward navigation buttons
   useEffect(() => {
@@ -461,7 +445,6 @@ export default function App() {
       setCurrentPathname(nextPath);
       if (
         isPublicDocumentsPath(nextPath) ||
-        !sessionToken ||
         !currentUser ||
         !currentUser.onboardingCompleted
       ) {
@@ -472,7 +455,7 @@ export default function App() {
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [currentPathname, sessionToken, currentUser, syncStateFromRoute]);
+  }, [currentPathname, currentUser, syncStateFromRoute]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -494,16 +477,13 @@ export default function App() {
   }, [typography]);
 
   useEffect(() => {
-    if (!sessionToken || !currentUser || !currentUser.onboardingCompleted) {
+    if (!currentUser || !currentUser.onboardingCompleted) {
       return;
     }
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch('/api/workspace', {
-          credentials: 'include',
-          headers: { Authorization: `Bearer ${sessionToken}` },
-        });
+        const res = await apiFetch('/api/workspace');
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as {
           dossiers?: ResearchDossier[];
@@ -544,7 +524,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [sessionToken, currentUser?.id, currentUser?.onboardingCompleted]);
+  }, [currentUser?.id, currentUser?.onboardingCompleted]);
 
   const handleStartResearch = async (params: {
     question: string;
@@ -592,19 +572,15 @@ export default function App() {
     setActiveDossier(initialDossier);
 
     try {
-      const response = await fetch('/api/research/stream', {
+      const response = await apiFetch('/api/research/stream', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: runId,
           question: params.question,
           methodology: params.methodology,
           africaFirst: params.africaFirst,
           multilingual: params.multilingual ?? false,
-          libraryDocuments,
         }),
       });
 
@@ -638,7 +614,10 @@ export default function App() {
           if (!dataLine) continue;
           const jsonStr = dataLine.slice(6).trim();
           if (!jsonStr) continue;
-          const evt = JSON.parse(jsonStr) as PipelineEvent;
+          const evt = JSON.parse(jsonStr) as PipelineEvent & {
+            quotaWarning?: string;
+            tokenBalance?: number;
+          };
 
           if (evt.type === 'trace') {
             setActiveDossier((prev) =>
@@ -682,12 +661,16 @@ export default function App() {
               ...prev.filter((d) => d.id !== evt.dossier.id),
             ]);
             if (typeof evt.tokenBalance === 'number') {
-              setCurrentUser((prev) =>
-                prev ? { ...prev, tokenBalance: evt.tokenBalance as number } : prev
-              );
+              handleBalanceUpdated(evt.tokenBalance);
+            }
+            if (evt.quotaWarning) {
+              setRestorationNotice(evt.quotaWarning);
             }
           } else if (evt.type === 'error') {
             setErrorMsg(evt.message);
+            if (typeof evt.tokenBalance === 'number') {
+              handleBalanceUpdated(evt.tokenBalance);
+            }
             setActiveDossier((prev) =>
               prev ? { ...prev, status: 'failed', error: evt.message } : prev
             );
@@ -706,54 +689,60 @@ export default function App() {
     }
   };
 
+  const reportWorkspaceSaveError = async (res: Response) => {
+    if (res.ok) return;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) setRestorationNotice(data.error);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleUpdateDossier = (updated: ResearchDossier) => {
     setActiveDossier(updated);
     setDossiers((prev) =>
       prev.map((d) => (d.id === updated.id ? updated : d))
     );
-    if (sessionToken) {
-      fetch('/api/workspace/dossiers', {
+    if (currentUser) {
+      apiFetch('/api/workspace/dossiers', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dossier: updated }),
-      }).catch(() => {});
+      })
+        .then(reportWorkspaceSaveError)
+        .catch(() => {});
     }
   };
 
   const handleDeleteDossier = (id: string) => {
     setDossiers((prev) => prev.filter((d) => d.id !== id));
     if (activeDossier?.id === id) setActiveDossier(null);
-    if (sessionToken) {
-      fetch(`/api/workspace/dossiers/${encodeURIComponent(id)}`, {
+    if (currentUser) {
+      apiFetch(`/api/workspace/dossiers/${encodeURIComponent(id)}`, {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${sessionToken}` },
       }).catch(() => {});
     }
   };
 
   const handleAddDocument = (doc: LibraryDocument, persistToServer = true) => {
     setLibraryDocuments((prev) => [doc, ...prev.filter((d) => d.id !== doc.id)]);
-    if (persistToServer && sessionToken) {
-      fetch('/api/workspace/documents', {
+    if (persistToServer && currentUser) {
+      apiFetch('/api/workspace/documents', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ document: doc }),
-      }).catch(() => {});
+      })
+        .then(reportWorkspaceSaveError)
+        .catch(() => {});
     }
   };
 
   const handleRemoveDocument = (id: string) => {
     setLibraryDocuments((prev) => prev.filter((d) => d.id !== id));
-    if (sessionToken) {
-      fetch(`/api/workspace/documents/${encodeURIComponent(id)}`, {
+    if (currentUser) {
+      apiFetch(`/api/workspace/documents/${encodeURIComponent(id)}`, {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${sessionToken}` },
       }).catch(() => {});
     }
   };
@@ -761,15 +750,14 @@ export default function App() {
   const handleAddDataset = (ds: DatasetRecord) => {
     setDatasets((prev) => [ds, ...prev.filter((d) => d.id !== ds.id)]);
     navigate('data_lab', { datasetId: ds.id });
-    if (sessionToken) {
-      fetch('/api/workspace/datasets', {
+    if (currentUser) {
+      apiFetch('/api/workspace/datasets', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dataset: ds }),
-      }).catch(() => {});
+      })
+        .then(reportWorkspaceSaveError)
+        .catch(() => {});
     }
   };
 
@@ -784,20 +772,17 @@ export default function App() {
       }
       return remaining;
     });
-    if (sessionToken) {
-      fetch(`/api/workspace/datasets/${encodeURIComponent(id)}`, {
+    if (currentUser) {
+      apiFetch(`/api/workspace/datasets/${encodeURIComponent(id)}`, {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${sessionToken}` },
       }).catch(() => {});
     }
   };
 
   const handleAuthenticated = (
-    token: string,
     user: UserProfile,
     policy?: PlatformPolicyState
   ) => {
-    setSessionToken(token);
     setCurrentUser(user);
     if (policy) setPlatformPolicy(policy);
     const intended = intendedRouteRef.current;
@@ -829,21 +814,18 @@ export default function App() {
 
   const handleToggleMfa = async () => {
     if (
-      !sessionToken ||
       !currentUser ||
-      currentUser.accessTier === 'institutional'
+      currentUser.accessTier === 'administrator' ||
+      (currentUser.accessTier === 'institutional' &&
+        platformPolicy.requireInstitutionalMfa)
     ) {
       return;
     }
     setMfaToggleError(null);
     try {
-      const res = await fetch('/api/auth/profile', {
+      const res = await apiFetch('/api/auth/profile', {
         method: 'PATCH',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mfaEnabled: !currentUser.mfaEnabled }),
       });
       const data = await res.json();
@@ -858,97 +840,134 @@ export default function App() {
     }
   };
 
-  const handleLinkOrcid = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!sessionToken || !currentUser || !orcidDraft.trim()) return;
+  const refreshCurrentUserFromSession = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/auth/session');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        authenticated?: boolean;
+        user?: UserProfile;
+        policy?: PlatformPolicyState;
+      };
+      if (data.authenticated && data.user) {
+        setCurrentUser(data.user);
+        if (data.policy) setPlatformPolicy(data.policy);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const clearOrcidPopup = useCallback(() => {
+    orcidPopupRef.current = null;
+    if (orcidPollRef.current !== null) {
+      window.clearInterval(orcidPollRef.current);
+      orcidPollRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearOrcidPopup();
+    };
+  }, [clearOrcidPopup]);
+
+  useEffect(() => {
+    const onMessage = async (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (!orcidPopupRef.current || event.source !== orcidPopupRef.current) {
+        return;
+      }
+      const payload = event.data as { type?: string; error?: string } | null;
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.type === 'OAUTH_AUTH_SUCCESS') {
+        clearOrcidPopup();
+        setOrcidLinkError(null);
+        await refreshCurrentUserFromSession();
+        setOrcidLinking(false);
+      } else if (payload.type === 'OAUTH_AUTH_ERROR') {
+        clearOrcidPopup();
+        setOrcidLinkError(payload.error || 'ORCID linking failed.');
+        setOrcidLinking(false);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [clearOrcidPopup, refreshCurrentUserFromSession]);
+
+  const handleStartOrcidLink = async () => {
+    if (!currentUser || orcidLinking) return;
+    setMenuOpen(true);
     setOrcidLinking(true);
     setOrcidLinkError(null);
     try {
-      const verifyRes = await fetch('/api/auth/orcid/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ orcidId: orcidDraft.trim() }),
-      });
-      const verifyJson = await verifyRes.json();
-      if (!verifyRes.ok) {
-        throw new Error(verifyJson.error || 'ORCID verification failed.');
+      const res = await apiFetch('/api/auth/orcid/url?mode=link');
+      const data = await res.json();
+      if (!res.ok || typeof data.url !== 'string') {
+        throw new Error(data.error || 'ORCID OAuth linking is not available.');
       }
-
-      const saveRes = await fetch('/api/auth/profile', {
-        method: 'PATCH',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify({
-          orcidId: verifyJson.orcidId,
-          orcidVerifiedName: verifyJson.verifiedName,
-        }),
-      });
-      const saveJson = await saveRes.json();
-      if (!saveRes.ok) {
-        throw new Error(saveJson.error || 'Could not save ORCID link.');
+      const parsed = new URL(data.url);
+      if (parsed.protocol !== 'https:' || parsed.hostname !== 'orcid.org') {
+        throw new Error('Unexpected ORCID authorization URL.');
       }
-      if (saveJson.user) setCurrentUser(saveJson.user);
-      setOrcidEditorOpen(false);
-      setOrcidDraft('');
+      const popup = window.open(
+        parsed.toString(),
+        'silacia_orcid_link',
+        'width=600,height=700'
+      );
+      if (!popup) {
+        throw new Error('Please allow popups for this site to link your ORCID iD.');
+      }
+      clearOrcidPopup();
+      orcidPopupRef.current = popup;
+      orcidPollRef.current = window.setInterval(async () => {
+        if (!orcidPopupRef.current || orcidPopupRef.current.closed) {
+          const hadPopup = Boolean(orcidPopupRef.current);
+          clearOrcidPopup();
+          if (hadPopup) {
+            await refreshCurrentUserFromSession();
+            setOrcidLinking(false);
+          }
+        }
+      }, 500);
     } catch (err) {
       setOrcidLinkError(
-        err instanceof Error ? err.message : 'Unable to link ORCID iD.'
+        err instanceof Error ? err.message : 'Unable to start ORCID linking.'
       );
-    } finally {
       setOrcidLinking(false);
     }
   };
 
   const handleUnlinkOrcid = async () => {
-    if (!sessionToken || !currentUser) return;
+    if (!currentUser || orcidLinking) return;
     setOrcidLinking(true);
     setOrcidLinkError(null);
     try {
-      const res = await fetch('/api/auth/profile', {
-        method: 'PATCH',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
-        body: JSON.stringify({ orcidId: '', orcidVerifiedName: '' }),
-      });
+      const res = await apiFetch('/api/auth/orcid', { method: 'DELETE' });
       const data = await res.json();
       if (res.ok && data.user) {
         setCurrentUser(data.user);
-        setOrcidEditorOpen(false);
+      } else if (data.error) {
+        setOrcidLinkError(data.error);
       }
     } catch {
-      // ignore
+      setOrcidLinkError('Unable to unlink ORCID iD right now.');
     } finally {
       setOrcidLinking(false);
     }
   };
 
   const openOrcidLinker = () => {
-    setMenuOpen(true);
-    setOrcidDraft(currentUser?.orcidId || '');
-    setOrcidLinkError(null);
-    setOrcidEditorOpen(true);
+    void handleStartOrcidLink();
   };
 
   const handleSignOut = async () => {
     try {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'X-Requested-With': 'SILACIA-App',
-          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
-        },
-      });
+      await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
       // ignore network errors on logout
     }
-    setSessionToken(null);
+    clearOrcidPopup();
     setCurrentUser(null);
     setDossiers([]);
     setActiveDossier(null);
@@ -968,7 +987,7 @@ export default function App() {
       <PlatformDocumentsView
         activeSlug={parseDocumentsSlug(currentPathname)}
         isAuthenticated={Boolean(
-          sessionToken && currentUser && currentUser.onboardingCompleted
+          currentUser && currentUser.onboardingCompleted
         )}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((d) => !d)}
@@ -994,16 +1013,14 @@ export default function App() {
     );
   }
 
-  if (!sessionToken || !currentUser || !currentUser.onboardingCompleted) {
+  if (!currentUser || !currentUser.onboardingCompleted) {
     return (
       <AuthGatewayView
         onAuthenticated={handleAuthenticated}
         skipIntro={skipIntroOnReturn}
         onOpenDocuments={openDocuments}
         initialUserForOnboarding={
-          sessionToken && currentUser && !currentUser.onboardingCompleted
-            ? { token: sessionToken, user: currentUser }
-            : null
+          currentUser && !currentUser.onboardingCompleted ? currentUser : null
         }
       />
     );
@@ -1168,90 +1185,61 @@ export default function App() {
                   : 'Individual · Private Workspace'}
             </div>
 
-            {/* Shared Personal ORCID Linking across all three tiers */}
-            <div className="pt-0.5 text-[10px]">
+            {/* Verified ORCID OAuth Linking across all three tiers */}
+            <div className="pt-0.5 text-[10px] space-y-1">
               {currentUser.orcidId ? (
                 <div className="flex items-center justify-between gap-2 text-emerald-700 dark:text-emerald-400">
-                  <span className="font-mono-tabular truncate">
+                  <span
+                    className="font-mono-tabular truncate"
+                    title={currentUser.orcidVerifiedName || currentUser.orcidId}
+                  >
                     ORCID: {currentUser.orcidId}
                   </span>
-                  <button
-                    type="button"
-                    onClick={openOrcidLinker}
-                    className="text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 shrink-0"
-                  >
-                    Edit
-                  </button>
+                  {!(
+                    currentUser.ssoProvider === 'orcid' &&
+                    currentUser.email.endsWith('.local')
+                  ) && (
+                    <button
+                      type="button"
+                      disabled={orcidLinking}
+                      onClick={handleUnlinkOrcid}
+                      className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50 shrink-0"
+                    >
+                      {orcidLinking ? '...' : 'Unlink'}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <button
                   type="button"
-                  onClick={openOrcidLinker}
-                  className="text-blue-700 dark:text-blue-400 hover:underline font-medium"
+                  disabled={orcidLinking}
+                  onClick={handleStartOrcidLink}
+                  className="text-blue-700 dark:text-blue-400 hover:underline font-medium disabled:opacity-50"
                 >
-                  Link personal ORCID iD
+                  {orcidLinking
+                    ? 'Connecting to ORCID...'
+                    : 'Link personal ORCID iD'}
                 </button>
               )}
-
-              {orcidEditorOpen && (
-                <form
-                  onSubmit={handleLinkOrcid}
-                  className="mt-2 space-y-1.5 bg-slate-100/80 dark:bg-slate-900/80 p-2 rounded-lg"
+              {orcidLinkError && (
+                <div
+                  role="alert"
+                  className="text-[10px] leading-snug text-red-600 dark:text-red-400"
                 >
-                  <input
-                    type="text"
-                    value={orcidDraft}
-                    onChange={(e) => setOrcidDraft(e.target.value)}
-                    placeholder="0000-0002-1825-0097"
-                    className="w-full px-2 py-1 text-[10px] font-mono-tabular bg-white dark:bg-slate-950 rounded text-slate-900 dark:text-slate-100 focus:outline-none"
-                  />
-                  {orcidLinkError && (
-                    <div className="text-[10px] text-red-600 dark:text-red-400">
-                      {orcidLinkError}
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between gap-2">
-                    <button
-                      type="submit"
-                      disabled={orcidLinking || !orcidDraft.trim()}
-                      className="text-[10px] font-semibold text-blue-700 dark:text-blue-400 hover:underline disabled:opacity-50"
-                    >
-                      {orcidLinking ? 'Verifying...' : 'Verify & Link'}
-                    </button>
-                    {currentUser.orcidId && (
-                      <button
-                        type="button"
-                        disabled={orcidLinking}
-                        onClick={handleUnlinkOrcid}
-                        className="text-[10px] text-red-600 hover:underline"
-                      >
-                        Unlink
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setOrcidEditorOpen(false)}
-                      className="text-[10px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                    >
-                      Close
-                    </button>
-                  </div>
-                </form>
+                  {orcidLinkError}
+                </div>
               )}
             </div>
 
             <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
-              {currentUser.accessTier === 'institutional' ? (
-                <span
-                  className={`font-medium ${
-                    platformPolicy.requireInstitutionalMfa
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  {platformPolicy.requireInstitutionalMfa
-                    ? 'MFA: Policy Enforced'
-                    : 'MFA: Policy Optional'}
+              {currentUser.accessTier === 'administrator' ? (
+                <span className="font-medium text-emerald-700 dark:text-emerald-400">
+                  MFA: Required (Admin)
+                </span>
+              ) : currentUser.accessTier === 'institutional' &&
+                platformPolicy.requireInstitutionalMfa ? (
+                <span className="font-medium text-emerald-700 dark:text-emerald-400">
+                  MFA: Policy Enforced
                 </span>
               ) : (
                 <button
@@ -1342,19 +1330,18 @@ export default function App() {
 
         {view === 'discover' && (
           <DiscoverView
-            sessionToken={sessionToken}
             initialQuery={routeDiscoverQuery}
             onQuerySync={(q) =>
               navigate('discover', { discoverQuery: q, replace: true })
             }
             onAddSourceToLibrary={(doc) => handleAddDocument(doc, true)}
             onLaunchResearch={handleStartResearch}
+            onBalanceUpdated={handleBalanceUpdated}
           />
         )}
 
         {view === 'african_observatory' && (
           <AfricanObservatoryView
-            sessionToken={sessionToken}
             initialIso3={routeObservatoryIso3}
             initialMode={routeObservatoryMode}
             initialCompareIso3={routeObservatoryCompare}
@@ -1369,6 +1356,7 @@ export default function App() {
               navigate('discover', { discoverQuery: instName })
             }
             onLaunchResearch={handleStartResearch}
+            onBalanceUpdated={handleBalanceUpdated}
           />
         )}
 
@@ -1382,7 +1370,6 @@ export default function App() {
 
         {view === 'data_lab' && (
           <DataLabView
-            sessionToken={sessionToken}
             datasets={datasets}
             selectedDatasetId={routeDatasetId}
             onSelectDatasetId={(dsId) =>
@@ -1390,6 +1377,7 @@ export default function App() {
             }
             onAddDataset={handleAddDataset}
             onDeleteDataset={handleDeleteDataset}
+            onBalanceUpdated={handleBalanceUpdated}
           />
         )}
 
@@ -1410,7 +1398,6 @@ export default function App() {
 
         {view === 'knowledge_library' && (
           <KnowledgeLibraryView
-            sessionToken={sessionToken}
             documents={libraryDocuments}
             dossiers={dossiers}
             onAddDocument={(doc) => handleAddDocument(doc, false)}
@@ -1422,6 +1409,7 @@ export default function App() {
             onDeleteDossier={handleDeleteDossier}
             onLaunchResearch={handleStartResearch}
             onNavigate={(nextV) => navigate(nextV)}
+            onBalanceUpdated={handleBalanceUpdated}
           />
         )}
 
@@ -1437,7 +1425,6 @@ export default function App() {
         {view === 'admin_console' &&
           currentUser.accessTier === 'administrator' && (
             <AdminConsoleView
-              sessionToken={sessionToken}
               currentUser={currentUser}
               onPolicyUpdated={(nextPolicy) => setPlatformPolicy(nextPolicy)}
               onCurrentUserUpdated={(updatedUser) => setCurrentUser(updatedUser)}
@@ -1448,7 +1435,6 @@ export default function App() {
       {currentUser.accessTier !== 'administrator' && (
         <TokenWalletModal
           isOpen={tokenModalOpen}
-          sessionToken={sessionToken}
           currentUser={currentUser}
           checkoutReturn={checkoutReturn}
           onClearCheckoutReturn={handleClearCheckoutReturn}

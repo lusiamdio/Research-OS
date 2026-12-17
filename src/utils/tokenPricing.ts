@@ -1,5 +1,3 @@
-import type { ResearchDossier, ResearchMethodology } from '../types/research';
-
 export const WELCOME_FREE_TOKENS = 100_000;
 export const TOKENS_PER_PURCHASE_PACK = 1_000_000;
 export const USD_CENTS_PER_MILLION_TOKENS = 300;
@@ -7,68 +5,75 @@ export const USD_PER_MILLION_TOKENS = 3;
 export const MAX_MILLIONS_PER_CHECKOUT = 333_333; // $999,999 USD max per single Stripe checkout; unlimited checkouts allowed
 export const MIN_RESEARCH_TOKENS = 10;
 export const MAX_RESEARCH_TOKENS = 100;
+export const MAX_CONCURRENT_RESEARCH_RUNS = 2;
+export const MAX_CONCURRENT_ADMIN_RUNS = 5;
 
-export const METHODOLOGY_PRICING: Record<
-  ResearchMethodology,
-  { base: number; levelLabel: string }
-> = {
-  scoping_review: { base: 10, levelLabel: 'Level 1 · Scoping Review' },
-  policy_analysis: { base: 22, levelLabel: 'Level 2 · Policy Analysis' },
-  comparative_research: {
-    base: 32,
-    levelLabel: 'Level 3 · Comparative Regional Study',
-  },
-  mixed_methods: {
-    base: 42,
-    levelLabel: 'Level 4 · Mixed-Methods Investigation',
-  },
-  systematic_review: {
-    base: 52,
-    levelLabel: 'Level 5 · Systematic Literature Review',
-  },
-  deep_research: { base: 65, levelLabel: 'Level 6 · Deep Research Council' },
-};
+export const ENDPOINT_TOKEN_COSTS = {
+  discoverAi: 10,
+  gapDiscovery: 10,
+  observatoryBrief: 10,
+  libraryPdfIngest: 15,
+  dataLabAnalyze: 10,
+} as const;
 
-export function estimateResearchTokenCost(params: {
-  methodology: ResearchMethodology;
-  africaFirst: boolean;
+/**
+ * Returns the metering envelope for a research run. Client-selected methodology
+ * guides the prompt only and never lowers or raises the server price.
+ */
+export function estimateResearchTokenCost(_params?: {
+  methodology?: string;
+  africaFirst?: boolean;
   multilingual?: boolean;
-}): { min: number; max: number; levelLabel: string } {
-  const tier =
-    METHODOLOGY_PRICING[params.methodology] ||
-    METHODOLOGY_PRICING.deep_research;
-  const scopeAddon =
-    (params.africaFirst ? 5 : 0) + (params.multilingual ? 15 : 0);
-  const rawMin = tier.base + scopeAddon;
-  const rawMax = rawMin + 15;
+}): { min: number; max: number; reserve: number; levelLabel: string } {
   return {
-    min: Math.max(MIN_RESEARCH_TOKENS, Math.min(MAX_RESEARCH_TOKENS, rawMin)),
-    max: Math.max(MIN_RESEARCH_TOKENS, Math.min(MAX_RESEARCH_TOKENS, rawMax)),
-    levelLabel: tier.levelLabel,
+    min: MIN_RESEARCH_TOKENS,
+    max: MAX_RESEARCH_TOKENS,
+    reserve: MAX_RESEARCH_TOKENS,
+    levelLabel: 'Metered by server work',
   };
 }
 
+/**
+ * Computes the final token charge strictly from server-measured work.
+ */
 export function calculateCompletedResearchTokenCost(params: {
-  methodology: ResearchMethodology;
-  africaFirst: boolean;
-  multilingual?: boolean;
-  dossier: ResearchDossier;
+  modelCalls: number;
+  sourceCount: number;
+  claimCount: number;
+  sectionCount: number;
+  webGroundingUsed?: boolean;
+  multilingualUsed?: boolean;
 }): { cost: number; levelLabel: string } {
-  const tier =
-    METHODOLOGY_PRICING[params.methodology] ||
-    METHODOLOGY_PRICING.deep_research;
-  const scopeAddon =
-    (params.africaFirst ? 5 : 0) + (params.multilingual ? 15 : 0);
+  const calls = Math.max(0, Math.trunc(params.modelCalls));
+  const sources = Math.max(0, Math.trunc(params.sourceCount));
+  const claims = Math.max(0, Math.trunc(params.claimCount));
+  const sections = Math.max(0, Math.trunc(params.sectionCount));
 
-  const evidenceWeight =
-    (params.dossier.sources?.length || 0) +
-    (params.dossier.claims?.length || 0) +
-    (params.dossier.sections?.length || 0);
-  const depthAddon = Math.min(15, Math.floor(evidenceWeight / 3));
+  const callCharge = calls * 8;
+  const groundingCharge = params.webGroundingUsed ? 8 : 0;
+  const multilingualCharge = params.multilingualUsed ? 10 : 0;
+  const evidenceCharge = Math.min(20, Math.floor((sources + claims + sections) / 2));
 
-  const total = tier.base + scopeAddon + depthAddon;
-  return {
-    cost: Math.max(MIN_RESEARCH_TOKENS, Math.min(MAX_RESEARCH_TOKENS, total)),
-    levelLabel: tier.levelLabel,
-  };
+  const total = callCharge + groundingCharge + multilingualCharge + evidenceCharge;
+  const cost = Math.max(MIN_RESEARCH_TOKENS, Math.min(MAX_RESEARCH_TOKENS, total));
+
+  let levelLabel = 'Standard Research Run';
+  if (cost >= 80) {
+    levelLabel = 'Full Council Synthesis';
+  } else if (cost >= 55) {
+    levelLabel = 'Extended Research Run';
+  } else if (cost <= 25) {
+    levelLabel = 'Compact Research Run';
+  }
+
+  return { cost, levelLabel };
+}
+
+/**
+ * Computes a partial charge when a research run fails or disconnects after model calls fired.
+ */
+export function calculatePartialFailedResearchCost(modelCalls: number): number {
+  const calls = Math.max(0, Math.trunc(modelCalls));
+  if (calls <= 0) return 0;
+  return Math.min(MAX_RESEARCH_TOKENS, Math.max(MIN_RESEARCH_TOKENS, calls * 8));
 }

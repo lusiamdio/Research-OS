@@ -16,14 +16,11 @@ import type {
   UserProfile,
 } from '../types/research';
 import { ResearchNetworkCanvas } from './ResearchNetworkCanvas';
+import { apiFetch } from '../utils/api';
 
 interface AuthGatewayViewProps {
-  onAuthenticated: (
-    token: string,
-    user: UserProfile,
-    policy?: PlatformPolicyState
-  ) => void;
-  initialUserForOnboarding?: { token: string; user: UserProfile } | null;
+  onAuthenticated: (user: UserProfile, policy?: PlatformPolicyState) => void;
+  initialUserForOnboarding?: UserProfile | null;
   skipIntro?: boolean;
   onOpenDocuments?: (slug?: string) => void;
 }
@@ -102,8 +99,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   >(initialModeFromUrl);
 
   const [accessTier, setAccessTier] = useState<AuthAccessTier>('individual');
-  const [adminConfigured, setAdminConfigured] = useState(false);
-  const [adminClaimed, setAdminClaimed] = useState(false);
   const [allowSelfRegistration, setAllowSelfRegistration] = useState(true);
   const [requireInstitutionalMfa, setRequireInstitutionalMfa] = useState(false);
   const [emailConfigured, setEmailConfigured] = useState(true);
@@ -133,12 +128,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   });
   const [instDomain, setInstDomain] = useState('uct.ac.za');
 
-  // Admin first-run claim state
-  const [claimName, setClaimName] = useState('');
-  const [claimEmail, setClaimEmail] = useState('');
-  const [claimOrg, setClaimOrg] = useState('');
-  const [claimPassword, setClaimPassword] = useState('');
-
   // Sign-up form state
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
@@ -146,9 +135,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   const [regCountry, setRegCountry] = useState('Kenya');
   const [regOrganisation, setRegOrganisation] = useState('');
   const [regRole, setRegRole] = useState<ResearchRoleOption>('Academic researcher');
-  const [regOrcid, setRegOrcid] = useState('');
-  const [regOrcidName, setRegOrcidName] = useState('');
-  const [orcidVerifying, setOrcidVerifying] = useState(false);
 
   // MFA challenge state
   const [mfaChallengeId, setMfaChallengeId] = useState('');
@@ -169,20 +155,17 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   const activeOauthProviderRef = useRef<'orcid' | 'ory'>('orcid');
 
   // Onboarding state
-  const [pendingToken, setPendingToken] = useState(
-    initialUserForOnboarding?.token || ''
-  );
   const [pendingUser, setPendingUser] = useState<UserProfile | null>(
-    initialUserForOnboarding?.user || null
+    initialUserForOnboarding || null
   );
   const [onboardRole, setOnboardRole] = useState<ResearchRoleOption>(
-    initialUserForOnboarding?.user.role || 'Academic researcher'
+    initialUserForOnboarding?.role || 'Academic researcher'
   );
   const [onboardInterests, setOnboardInterests] = useState<
     ResearchInterestOption[]
   >(
-    initialUserForOnboarding?.user.interests?.length
-      ? initialUserForOnboarding.user.interests
+    initialUserForOnboarding?.interests?.length
+      ? initialUserForOnboarding.interests
       : ['Artificial Intelligence', 'Public Policy']
   );
 
@@ -261,11 +244,9 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   }, [initialUserForOnboarding]);
 
   useEffect(() => {
-    fetch('/api/auth/status')
+    apiFetch('/api/auth/status')
       .then((r) => r.json())
       .then((data) => {
-        setAdminConfigured(Boolean(data.adminConfigured));
-        setAdminClaimed(Boolean(data.adminClaimed));
         setAllowSelfRegistration(data.allowSelfRegistration !== false);
         setRequireInstitutionalMfa(Boolean(data.requireInstitutionalMfa));
         setEmailConfigured(data.emailConfigured !== false);
@@ -289,12 +270,10 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   }, []);
 
   const handleSessionEstablished = (
-    token: string,
     user: UserProfile,
     policy?: PlatformPolicyState
   ) => {
     if (!user.onboardingCompleted) {
-      setPendingToken(token);
       setPendingUser(user);
       setOnboardRole(user.role);
       setOnboardInterests(
@@ -305,7 +284,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       setGatewayMode('onboarding');
       return;
     }
-    onAuthenticated(token, user, policy);
+    onAuthenticated(user, policy);
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -323,9 +302,8 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     }
 
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await apiFetch('/api/auth/login', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: email.trim(),
@@ -346,62 +324,11 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
         return;
       }
 
-      handleSessionEstablished(data.token, data.user, data.policy);
+      handleSessionEstablished(data.user, data.policy);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Sign-in failed.');
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleClaimAdmin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
-    setErrorMsg(null);
-    try {
-      const res = await fetch('/api/auth/admin/claim', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fullName: claimName.trim(),
-          email: claimEmail.trim(),
-          organisation: claimOrg.trim() || 'Institutional Governance',
-          password: claimPassword,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Administrator setup failed.');
-      setAdminClaimed(true);
-      onAuthenticated(data.token, data.user, data.policy);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Setup failed.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleVerifyOrcid = async (
-    targetOrcid: string,
-    onVerified: (cleaned: string, name: string) => void
-  ) => {
-    setOrcidVerifying(true);
-    setErrorMsg(null);
-    try {
-      const res = await fetch('/api/auth/orcid/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ orcidId: targetOrcid.trim() }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'ORCID lookup failed.');
-      onVerified(data.orcidId, data.verifiedName);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Unable to verify ORCID iD.'
-      );
-    } finally {
-      setOrcidVerifying(false);
     }
   };
 
@@ -410,9 +337,8 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/auth/register', {
+      const res = await apiFetch('/api/auth/register', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fullName: regName.trim(),
@@ -421,14 +347,12 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
           country: regCountry,
           organisation: regOrganisation.trim(),
           role: regRole,
-          orcidId: regOrcid.trim() || undefined,
-          orcidVerifiedName: regOrcidName || undefined,
           accessTier: accessTier === 'institutional' ? 'institutional' : 'individual',
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Registration failed.');
-      handleSessionEstablished(data.token, data.user, data.policy);
+      handleSessionEstablished(data.user, data.policy);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Registration failed.');
     } finally {
@@ -441,9 +365,8 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/auth/mfa/verify', {
+      const res = await apiFetch('/api/auth/mfa/verify', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           challengeId: mfaChallengeId,
@@ -453,7 +376,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'MFA verification failed.');
-      handleSessionEstablished(data.token, data.user, data.policy);
+      handleSessionEstablished(data.user, data.policy);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'MFA verification failed.'
@@ -465,13 +388,10 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
 
   const hydrateSessionAfterOAuth = async () => {
     try {
-      const res = await fetch('/api/auth/session', {
-        credentials: 'include',
-        headers: { 'X-Requested-With': 'SILACIA-App' },
-      });
+      const res = await apiFetch('/api/auth/session');
       const data = await res.json();
-      if (res.ok && data.authenticated && data.token && data.user) {
-        handleSessionEstablished(data.token, data.user, data.policy);
+      if (res.ok && data.authenticated && data.user) {
+        handleSessionEstablished(data.user, data.policy);
         return true;
       }
     } catch {
@@ -563,10 +483,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/auth/orcid/url', {
-        credentials: 'include',
-        headers: { 'X-Requested-With': 'SILACIA-App' },
-      });
+      const res = await apiFetch('/api/auth/orcid/url');
       const data = await res.json();
       if (!res.ok || typeof data.url !== 'string') {
         throw new Error(data.error || 'Unable to start ORCID sign-in.');
@@ -596,10 +513,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
         /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)
           ? `?login_hint=${encodeURIComponent(trimmedEmail)}`
           : '';
-      const res = await fetch(`/api/auth/ory/url${query}`, {
-        credentials: 'include',
-        headers: { 'X-Requested-With': 'SILACIA-App' },
-      });
+      const res = await apiFetch(`/api/auth/ory/url${query}`);
       const data = await res.json();
       if (!res.ok || typeof data.url !== 'string') {
         throw new Error(
@@ -631,7 +545,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     setErrorMsg(null);
     setResetNotice('');
     try {
-      const res = await fetch('/api/auth/forgot-password', {
+      const res = await apiFetch('/api/auth/forgot-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: resetEmail.trim() }),
@@ -652,7 +566,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/auth/reset-password', {
+      const res = await apiFetch('/api/auth/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -684,17 +598,13 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
 
   const handleCompleteOnboarding = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingToken || !pendingUser) return;
+    if (!pendingUser) return;
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/auth/profile', {
+      const res = await apiFetch('/api/auth/profile', {
         method: 'PATCH',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${pendingToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           role: onboardRole,
           interests: onboardInterests,
@@ -703,7 +613,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not save profile.');
-      onAuthenticated(pendingToken, data.user);
+      onAuthenticated(data.user, data.policy);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not save profile.'
@@ -1208,39 +1118,8 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                   />
                 </div>
 
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    ORCID iD (optional academic verification)
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={regOrcid}
-                      onChange={(e) => setRegOrcid(e.target.value)}
-                      placeholder="0000-0000-0000-0000"
-                      className="flex-1 bg-white px-3.5 py-2 rounded-lg text-xs font-mono-tabular text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                    />
-                    {regOrcid.trim().length > 0 && (
-                      <button
-                        type="button"
-                        disabled={orcidVerifying}
-                        onClick={() =>
-                          handleVerifyOrcid(regOrcid, (cleaned, name) => {
-                            setRegOrcid(cleaned);
-                            setRegOrcidName(name);
-                          })
-                        }
-                        className="px-3 py-2 text-xs font-semibold text-[#4776A8] bg-white hover:bg-slate-100 rounded-lg whitespace-nowrap"
-                      >
-                        {orcidVerifying ? 'Checking...' : 'Verify'}
-                      </button>
-                    )}
-                  </div>
-                  {regOrcidName && (
-                    <div className="text-[11px] text-emerald-700 mt-1">
-                      Verified ORCID: {regOrcidName}
-                    </div>
-                  )}
+                <div className="sm:col-span-2 text-[11px] text-slate-500 leading-relaxed">
+                  ORCID iD verification is completed via ORCID OAuth after signing in, so attributed author names are always confirmed by ORCID.
                 </div>
               </div>
 
@@ -1274,91 +1153,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
 
           {/* LOGIN VIEW (INDIVIDUAL / INSTITUTIONAL / ADMINISTRATOR) */}
           {gatewayMode === 'login' && (
-            <>
-              {accessTier === 'administrator' &&
-              !adminConfigured &&
-              !adminClaimed ? (
-                <form onSubmit={handleClaimAdmin} className="space-y-5">
-                  <div className="space-y-2">
-                    <h2 className="font-serif-editorial text-3xl font-semibold text-[#101D32]">
-                      Claim Governance Access.
-                    </h2>
-                    <p className="text-sm text-slate-600 leading-relaxed">
-                      Establish the primary administrator credential for institutional
-                      dashboards, user permissions, and infrastructure controls.
-                    </p>
-                  </div>
-
-                  <div className="space-y-3.5">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 mb-1">
-                        Administrator name
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={claimName}
-                        onChange={(e) => setClaimName(e.target.value)}
-                        placeholder="Prof. Thabo Ndlovu"
-                        className="w-full bg-white px-4 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 mb-1">
-                        Institutional email
-                      </label>
-                      <input
-                        type="email"
-                        required
-                        value={claimEmail}
-                        onChange={(e) => setClaimEmail(e.target.value)}
-                        placeholder="admin@institution.ac.za"
-                        className="w-full bg-white px-4 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 mb-1">
-                        Organisation
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={claimOrg}
-                        onChange={(e) => setClaimOrg(e.target.value)}
-                        placeholder="Research Council / University"
-                        className="w-full bg-white px-4 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 mb-1">
-                        Administrator password (min. 8 characters)
-                      </label>
-                      <input
-                        type="password"
-                        required
-                        minLength={8}
-                        value={claimPassword}
-                        onChange={(e) => setClaimPassword(e.target.value)}
-                        placeholder="Create secure password"
-                        className="w-full bg-white px-4 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                      />
-                    </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-[#F5F6F8] bg-[#101D32] hover:bg-[#192b49] disabled:opacity-50 rounded-lg transition-colors"
-                  >
-                    {submitting ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      'Claim & Open Admin Console'
-                    )}
-                  </button>
-                </form>
-              ) : (
-                <div className="space-y-6">
+            <div className="space-y-6">
                   <div className="space-y-2">
                     <h2 className="font-serif-editorial text-3xl font-semibold tracking-tight text-[#101D32]">
                       {accessTier === 'institutional'
@@ -1417,9 +1212,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                     <div>
                       <div className="flex items-center justify-between mb-1.5">
                         <label className="text-xs font-medium text-slate-600">
-                          {accessTier === 'administrator' && adminConfigured
-                            ? 'Password or Admin Passcode'
-                            : 'Password'}
+                          Password
                         </label>
                         <button
                           type="button"
@@ -1471,6 +1264,12 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                   {accessTier === 'institutional' && requireInstitutionalMfa && (
                     <div className="text-[11px] text-[#101D32] bg-white px-3.5 py-2.5 rounded-lg">
                       Institutional MFA policy is active: a 6-digit verification challenge is required on sign-in.
+                    </div>
+                  )}
+
+                  {accessTier === 'administrator' && (
+                    <div className="text-[11px] text-[#101D32] bg-white px-3.5 py-2.5 rounded-lg leading-relaxed">
+                      Administrator sign-in uses your individual account password and a mandatory 6-digit email verification code. Initial administrator access is granted directly in the database.
                     </div>
                   )}
 
@@ -1569,9 +1368,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                       </div>
                     </>
                   )}
-                </div>
-              )}
-            </>
+            </div>
           )}
         </div>
 

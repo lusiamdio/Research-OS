@@ -82,9 +82,9 @@ const EIGHT_LAYERS: Array<{
   {
     layer: '08. Enterprise Governance & Federation',
     responsibility:
-      'Multi-role RBAC, SAML/OIDC federation directories, residency policy, and access governance',
+      'Multi-role RBAC, OIDC/SAML federation directories, and access governance',
     status: 'Operational',
-    tech: 'SQLite RBAC + Signed HttpOnly Session Cookies',
+    tech: 'Supabase PostgreSQL / SQLite RBAC + Signed HttpOnly Session Cookies',
     targetView: 'command_centre',
   },
 ];
@@ -124,7 +124,7 @@ const ROADMAP_WAVES = [
     targetView: 'african_observatory' as WorkspaceView,
   },
   {
-    wave: 'Wave 4: Sovereign Persistence & Studio Publishing (Operational)',
+    wave: 'Wave 4: Persistent Workspace & Studio Publishing (Operational)',
     deliverables: [
       'Persistent researcher dossiers, document RAG repositories, and datasets',
       'Recognized browser session continuity & institutional directory controls',
@@ -357,7 +357,7 @@ export const ArchitectureView: React.FC<ArchitectureViewProps> = ({
           <section className="space-y-2.5">
             <Cpu className="w-5 h-5 text-blue-700 dark:text-blue-400" />
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Human Review & Data Sovereignty
+              Human Review & Data Governance
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
               Automated evidence metrics never substitute for human peer or ethics review. All API credentials remain server-side, and uploaded institutional documents stay isolated in the user workspace.

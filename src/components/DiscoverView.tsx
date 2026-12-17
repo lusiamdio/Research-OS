@@ -16,9 +16,9 @@ import type {
   ResearchMethodology,
   ResearchSource,
 } from '../types/research';
+import { apiFetch } from '../utils/api';
 
 interface DiscoverViewProps {
-  sessionToken: string;
   initialQuery?: string;
   onQuerySync?: (query: string) => void;
   onAddSourceToLibrary: (doc: LibraryDocument) => void;
@@ -28,14 +28,15 @@ interface DiscoverViewProps {
     africaFirst: boolean;
     multilingual: boolean;
   }) => void;
+  onBalanceUpdated?: (nextBalance: number) => void;
 }
 
 export const DiscoverView: React.FC<DiscoverViewProps> = ({
-  sessionToken,
   initialQuery = '',
   onQuerySync,
   onAddSourceToLibrary,
   onLaunchResearch,
+  onBalanceUpdated,
 }) => {
   const [query, setQuery] = useState(initialQuery);
   const [africaFirst, setAfricaFirst] = useState(true);
@@ -73,12 +74,9 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
     setError(null);
     setCandidateGaps([]);
     try {
-      const res = await fetch('/api/discover', {
+      const res = await apiFetch('/api/discover', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: trimmed,
           africaFirst,
@@ -96,6 +94,9 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
       setResults(data.sources || []);
       setBriefingNotes(data.briefingNotes || '');
       setTranslatedQueries(data.translatedQueries || {});
+      if (typeof data.tokenBalance === 'number') {
+        onBalanceUpdated?.(data.tokenBalance);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Discovery failed');
     } finally {
@@ -123,12 +124,9 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
     setGapLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/gaps/discover', {
+      const res = await apiFetch('/api/gaps/discover', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: query.trim(), africaFirst }),
       });
       const data = await res.json();
@@ -136,6 +134,9 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
       setCandidateGaps(data.candidateGaps || []);
       if (results.length === 0 && data.sources) {
         setResults(data.sources);
+      }
+      if (typeof data.tokenBalance === 'number') {
+        onBalanceUpdated?.(data.tokenBalance);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gap discovery failed');
@@ -157,7 +158,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
   });
 
   const handleSaveToLibrary = (src: ResearchSource) => {
-    const rawText = `${src.title}\nAuthors: ${src.authors.join(', ')}\nVenue: ${src.venue} (${src.year ?? 'n.d.'})\nDOI: ${src.doi || 'N/A'}\nURL: ${src.url}\n\n${src.abstract}`;
+    const rawText = `${src.title}\nAuthors: ${src.authors.length > 0 ? src.authors.join(', ') : 'Not listed'}\nVenue: ${src.venue} (${src.year ?? 'n.d.'})\nDOI: ${src.doi || 'N/A'}\nURL: ${src.url}\n\n${src.abstract}`;
     onAddSourceToLibrary({
       id: `lib_${Date.now()}_${src.id}`,
       title: src.title,
@@ -436,7 +437,8 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                 )}
 
                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                  {src.authors.join(', ')} — {src.venue}
+                  {src.authors.length > 0 ? `${src.authors.join(', ')} — ` : ''}
+                  {src.venue}
                   {src.doi ? ` · DOI: ${src.doi}` : ''}
                 </div>
 

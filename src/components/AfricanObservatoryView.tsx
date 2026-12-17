@@ -13,9 +13,9 @@ import type {
   CountryObservatoryProfile,
   ResearchMethodology,
 } from '../types/research';
+import { apiFetch } from '../utils/api';
 
 interface AfricanObservatoryViewProps {
-  sessionToken: string;
   initialIso3?: string;
   initialMode?: 'profile' | 'compare';
   initialCompareIso3?: string[];
@@ -31,6 +31,7 @@ interface AfricanObservatoryViewProps {
     africaFirst: boolean;
     multilingual: boolean;
   }) => void;
+  onBalanceUpdated?: (nextBalance: number) => void;
 }
 
 const REGIONS: Array<AfricanRegion | 'All'> = [
@@ -68,13 +69,13 @@ function MiniSparkline({ series }: { series: Array<{ year: number; value: number
 }
 
 export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
-  sessionToken,
   initialIso3 = 'KEN',
   initialMode = 'profile',
   initialCompareIso3,
   onRouteChange,
   onDiscoverInstitution,
   onLaunchResearch,
+  onBalanceUpdated,
 }) => {
   const [regionFilter, setRegionFilter] = useState<AfricanRegion | 'All'>('All');
   const [searchTerm, setSearchTerm] = useState('');
@@ -125,17 +126,17 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
     }
     setError(null);
     try {
-      const res = await fetch('/api/observatory/country', {
+      const res = await apiFetch('/api/observatory/country', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ iso3, includeBrief }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load country data');
       setProfile(data);
+      if (typeof data.tokenBalance === 'number') {
+        onBalanceUpdated?.(data.tokenBalance);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Country fetch failed');
     } finally {
@@ -149,12 +150,9 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/observatory/compare', {
+      const res = await apiFetch('/api/observatory/compare', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ iso3List: isoList }),
       });
       const data = await res.json();
@@ -427,7 +425,7 @@ export const AfricanObservatoryView: React.FC<AfricanObservatoryViewProps> = ({
                       ) : (
                         <>
                           <Globe className="w-3.5 h-3.5" />
-                          Generate Intelligence Brief
+                          Generate Intelligence Brief (10 tokens)
                         </>
                       )}
                     </button>
