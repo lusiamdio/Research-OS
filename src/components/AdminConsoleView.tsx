@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
   Building2,
+  Check,
+  Copy,
   Loader2,
   Plus,
   RefreshCw,
+  Settings2,
   ShieldCheck,
   Trash2,
   Users,
@@ -38,6 +41,21 @@ interface AdminOverviewData {
     administrators: number;
     mfaEnforcedUsers: number;
     orcidLinkedUsers: number;
+  };
+  configuration?: {
+    publicOrigin: string;
+    stripeWebhookUrl: string;
+    stripeConfigured: boolean;
+    stripeWebhookConfigured: boolean;
+    stripeMode: 'live' | 'test' | null;
+    sessionSecretConfigured: boolean;
+    emailConfigured: boolean;
+    orcidOauthConfigured: boolean;
+    orcidAuthorizeUrl?: string;
+    orcidTokenUrl?: string;
+    orcidCallbackUrl?: string;
+    institutionalSsoConfigured: boolean;
+    databaseMode: string;
   };
 }
 
@@ -75,6 +93,19 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
   const [newDirCountry, setNewDirCountry] = useState('');
   const [newDirProtocol, setNewDirProtocol] = useState<'SAML 2.0' | 'OIDC'>('SAML 2.0');
   const [dirBusy, setDirBusy] = useState(false);
+  const [copiedWebhook, setCopiedWebhook] = useState(false);
+
+  const handleCopyWebhook = async (url: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        setCopiedWebhook(true);
+        window.setTimeout(() => setCopiedWebhook(false), 2000);
+      }
+    } catch {
+      // ignore clipboard restrictions inside iframe
+    }
+  };
 
   const loadOverview = async () => {
     setLoading(true);
@@ -291,7 +322,8 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
           </section>
 
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-12 items-start">
-            <section className="xl:col-span-8 space-y-4">
+            <div className="xl:col-span-8 space-y-12">
+              <section className="space-y-4">
               <div className="flex items-center gap-2">
                 <Users className="w-4 h-4 text-blue-700 dark:text-blue-400" />
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -404,7 +436,139 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                   </tbody>
                 </table>
               </div>
-            </section>
+              </section>
+
+              {data.configuration && (
+                <section className="pt-8 border-t border-slate-200/70 dark:border-slate-800/80 space-y-4">
+                  <div className="flex items-center gap-2">
+                    <Settings2 className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Platform &amp; Billing Configuration
+                    </h2>
+                  </div>
+
+                  <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-4 text-xs">
+                    <div>
+                      <dt className="text-slate-400">Production Domain</dt>
+                      <dd className="mt-0.5 font-mono-tabular text-slate-900 dark:text-slate-100 break-all">
+                        {data.configuration.publicOrigin}
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="text-slate-400">Stripe Webhook Endpoint</dt>
+                      <dd className="mt-0.5 flex items-center gap-2 min-w-0">
+                        <span className="font-mono-tabular text-slate-900 dark:text-slate-100 break-all">
+                          {data.configuration.stripeWebhookUrl}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyWebhook(data.configuration!.stripeWebhookUrl)
+                          }
+                          aria-label="Copy Stripe webhook endpoint URL"
+                          className="inline-flex items-center gap-1 shrink-0 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline"
+                        >
+                          {copiedWebhook ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              Copy
+                            </>
+                          )}
+                        </button>
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="text-slate-400">Stripe Checkout</dt>
+                      <dd className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">
+                        {data.configuration.stripeConfigured
+                          ? data.configuration.stripeMode === 'live'
+                            ? 'Live mode'
+                            : 'Test mode'
+                          : 'Not configured'}
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="text-slate-400">Webhook Signing Secret</dt>
+                      <dd className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">
+                        {data.configuration.stripeWebhookConfigured
+                          ? 'Configured'
+                          : 'Not set'}
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="text-slate-400">Transactional Email</dt>
+                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300">
+                        {data.configuration.emailConfigured
+                          ? 'Configured'
+                          : 'Not set — required for MFA and password reset'}
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="text-slate-400">Session Signing Secret</dt>
+                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300">
+                        {data.configuration.sessionSecretConfigured
+                          ? 'Persistent'
+                          : 'Ephemeral — resets on server restart'}
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="text-slate-400">ORCID OAuth Sign-In</dt>
+                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300 space-y-1">
+                        <div>
+                          {data.configuration.orcidOauthConfigured
+                            ? 'Configured'
+                            : 'Optional — not set'}
+                        </div>
+                        {data.configuration.orcidAuthorizeUrl && (
+                          <div className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                            Authorize: {data.configuration.orcidAuthorizeUrl}
+                          </div>
+                        )}
+                        {data.configuration.orcidTokenUrl && (
+                          <div className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                            Token: {data.configuration.orcidTokenUrl}
+                          </div>
+                        )}
+                        {data.configuration.orcidCallbackUrl && (
+                          <div className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                            Callback: {data.configuration.orcidCallbackUrl}
+                          </div>
+                        )}
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="text-slate-400">Institutional SSO (SAML / OIDC)</dt>
+                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300">
+                        {data.configuration.institutionalSsoConfigured
+                          ? 'Configured'
+                          : 'Not set — email and password active'}
+                      </dd>
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <dt className="text-slate-400">Data Storage</dt>
+                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300">
+                        {data.configuration.databaseMode === 'local_sqlite'
+                          ? 'Local SQLite — migrate to a hosted database before public launch'
+                          : data.configuration.databaseMode}
+                      </dd>
+                    </div>
+                  </dl>
+                </section>
+              )}
+            </div>
 
             <aside className="xl:col-span-4 space-y-8">
               <section className="space-y-4">

@@ -1,41 +1,107 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Coins, Loader2, X } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Coins,
+  ExternalLink,
+  Loader2,
+  Lock,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import type { TokenTransaction, UserProfile } from '../types/research';
 import {
+  MAX_MILLIONS_PER_CHECKOUT,
   TOKENS_PER_PURCHASE_PACK,
   USD_PER_MILLION_TOKENS,
   WELCOME_FREE_TOKENS,
 } from '../utils/tokenPricing';
 
+export interface CheckoutReturnState {
+  status: 'success' | 'cancelled';
+  sessionId?: string;
+}
+
+interface PendingCheckoutSession {
+  sessionId: string;
+  checkoutUrl: string;
+  millions: number;
+  tokensAdded: number;
+  amountUsdCents: number;
+}
+
 interface TokenWalletModalProps {
   isOpen: boolean;
   sessionToken: string;
   currentUser: UserProfile;
+  checkoutReturn?: CheckoutReturnState | null;
+  onClearCheckoutReturn?: () => void;
   onClose: () => void;
   onBalanceUpdated: (nextBalance: number) => void;
 }
 
 const PRESET_PACK_MILLIONS = [1, 5, 10, 50];
 
+function isSafeStripeCheckoutUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  try {
+    const parsed = new URL(raw);
+    return (
+      parsed.protocol === 'https:' && parsed.hostname === 'checkout.stripe.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isRunningInIframe(): boolean {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function formatUsdFromCents(cents: number): string {
+  return (cents / 100).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
 export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
   isOpen,
   sessionToken,
   currentUser,
+  checkoutReturn = null,
+  onClearCheckoutReturn,
   onClose,
   onBalanceUpdated,
 }) => {
   const [balance, setBalance] = useState<number>(currentUser.tokenBalance || 0);
   const [transactions, setTransactions] = useState<TokenTransaction[]>([]);
   const [loadingWallet, setLoadingWallet] = useState(false);
+  const [stripeConfigured, setStripeConfigured] = useState<boolean | null>(null);
+  const [stripeMode, setStripeMode] = useState<'live' | 'test' | null>(null);
   const [millionsInput, setMillionsInput] = useState<string>('1');
-  const [purchasing, setPurchasing] = useState(false);
+  const [creatingSession, setCreatingSession] = useState(false);
+  const [verifyingSession, setVerifyingSession] = useState(false);
+  const [pendingCheckout, setPendingCheckout] =
+    useState<PendingCheckoutSession | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [receiptNotice, setReceiptNotice] = useState<string | null>(null);
+
+  const onBalanceUpdatedRef = useRef(onBalanceUpdated);
+  onBalanceUpdatedRef.current = onBalanceUpdated;
+  const onClearCheckoutReturnRef = useRef(onClearCheckoutReturn);
+  onClearCheckoutReturnRef.current = onClearCheckoutReturn;
+  const openedExternalCheckoutRef = useRef(false);
+  const verifyInFlightRef = useRef(false);
 
   const loadWallet = useCallback(async () => {
     if (!sessionToken) return;
     setLoadingWallet(true);
-    setError(null);
     try {
       const res = await fetch('/api/tokens/wallet', {
         credentials: 'include',
@@ -44,51 +110,192 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
           'X-Requested-With': 'SILACIA-App',
         },
       });
-      const json = await res.json();
+      const json = (await res.json()) as {
+        error?: string;
+        tokenBalance?: number;
+        transactions?: TokenTransaction[];
+        stripe?: {
+          configured?: boolean;
+          mode?: 'live' | 'test' | null;
+        };
+      };
       if (!res.ok) {
         throw new Error(json.error || 'Unable to load token wallet.');
       }
       const nextBal = Number(json.tokenBalance ?? 0);
       setBalance(nextBal);
       setTransactions(Array.isArray(json.transactions) ? json.transactions : []);
-      onBalanceUpdated(nextBal);
+      setStripeConfigured(Boolean(json.stripe?.configured));
+      setStripeMode(json.stripe?.mode ?? null);
+      onBalanceUpdatedRef.current(nextBal);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load wallet.');
     } finally {
       setLoadingWallet(false);
     }
-  }, [sessionToken, onBalanceUpdated]);
+  }, [sessionToken]);
 
+  const verifyCheckoutSession = useCallback(
+    async (sessionId: string, options?: { silentPending?: boolean }) => {
+      if (!sessionToken || !sessionId || verifyInFlightRef.current) return;
+      verifyInFlightRef.current = true;
+      setVerifyingSession(true);
+      if (!options?.silentPending) {
+        setError(null);
+        setInfoNotice(null);
+      }
+
+      try {
+        const res = await fetch('/api/tokens/checkout-session/verify', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+            'X-Requested-With': 'SILACIA-App',
+          },
+          body: JSON.stringify({ sessionId }),
+        });
+        const json = (await res.json()) as {
+          error?: string;
+          status?: 'fulfilled' | 'pending' | 'expired' | 'failed';
+          tokenBalance?: number;
+          transaction?: TokenTransaction | null;
+        };
+        if (!res.ok) {
+          throw new Error(json.error || 'Unable to verify Stripe payment.');
+        }
+
+        if (json.status === 'fulfilled') {
+          if (
+            typeof json.tokenBalance === 'number' &&
+            Number.isFinite(json.tokenBalance)
+          ) {
+            setBalance(json.tokenBalance);
+            onBalanceUpdatedRef.current(json.tokenBalance);
+          }
+          setPendingCheckout(null);
+          openedExternalCheckoutRef.current = false;
+          setInfoNotice(null);
+          setError(null);
+          if (json.transaction) {
+            const tx = json.transaction;
+            setTransactions((prev) => [
+              tx,
+              ...prev.filter((item) => item.id !== tx.id),
+            ]);
+            setReceiptNotice(
+              `Payment confirmed via Stripe. Credited ${tx.tokensDelta.toLocaleString()} tokens ($${formatUsdFromCents(
+                tx.amountUsdCents || 0
+              )} USD)${tx.referenceId ? ` · Ref ${tx.referenceId}` : ''}.`
+            );
+          } else {
+            setReceiptNotice('Payment confirmed via Stripe. Your token balance has been updated.');
+          }
+          onClearCheckoutReturnRef.current?.();
+          await loadWallet();
+        } else if (json.status === 'expired' || json.status === 'failed') {
+          setPendingCheckout(null);
+          openedExternalCheckoutRef.current = false;
+          setError(
+            json.status === 'expired'
+              ? 'That Stripe checkout session expired before payment completed.'
+              : 'Stripe reported that the payment did not complete. Please try again.'
+          );
+          onClearCheckoutReturnRef.current?.();
+        } else if (!options?.silentPending) {
+          setInfoNotice(
+            'Payment has not been confirmed by Stripe yet. Complete checkout or check again in a moment.'
+          );
+        }
+      } catch (err) {
+        if (!options?.silentPending) {
+          setError(
+            err instanceof Error ? err.message : 'Unable to verify payment.'
+          );
+        }
+      } finally {
+        verifyInFlightRef.current = false;
+        setVerifyingSession(false);
+      }
+    },
+    [sessionToken, loadWallet]
+  );
+
+  // Sync displayed balance when prop changes from completed research runs.
   useEffect(() => {
-    if (isOpen) {
+    setBalance(currentUser.tokenBalance || 0);
+  }, [currentUser.tokenBalance]);
+
+  // Load wallet ledger once whenever modal opens.
+  useEffect(() => {
+    if (!isOpen) return;
+    setError(null);
+    if (!checkoutReturn) {
       setReceiptNotice(null);
-      setError(null);
-      setBalance(currentUser.tokenBalance || 0);
-      loadWallet();
+      setInfoNotice(null);
     }
-  }, [isOpen, currentUser.tokenBalance, loadWallet]);
+    loadWallet();
+  }, [isOpen, loadWallet]);
+
+  // Handle redirect return from Stripe Checkout (?checkout=success|cancelled).
+  useEffect(() => {
+    if (!isOpen || !checkoutReturn) return;
+    if (checkoutReturn.status === 'cancelled') {
+      setPendingCheckout(null);
+      setInfoNotice('Stripe checkout was cancelled. No charge was made.');
+      onClearCheckoutReturnRef.current?.();
+      return;
+    }
+    if (checkoutReturn.status === 'success' && checkoutReturn.sessionId) {
+      verifyCheckoutSession(checkoutReturn.sessionId);
+    }
+  }, [isOpen, checkoutReturn, verifyCheckoutSession]);
+
+  // When checkout opened in a new tab (embedded preview), re-check automatically on tab return.
+  useEffect(() => {
+    if (!isOpen || !pendingCheckout) return;
+    const handleReturnFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (!openedExternalCheckoutRef.current) return;
+      verifyCheckoutSession(pendingCheckout.sessionId, { silentPending: true });
+    };
+    window.addEventListener('focus', handleReturnFocus);
+    document.addEventListener('visibilitychange', handleReturnFocus);
+    return () => {
+      window.removeEventListener('focus', handleReturnFocus);
+      document.removeEventListener('visibilitychange', handleReturnFocus);
+    };
+  }, [isOpen, pendingCheckout, verifyCheckoutSession]);
 
   if (!isOpen) return null;
 
-  const parsedMillions = Math.floor(Number(millionsInput));
+  const trimmedInput = millionsInput.trim();
+  const parsedMillions = Number(trimmedInput);
   const validQuantity =
-    Number.isFinite(parsedMillions) &&
+    trimmedInput.length > 0 &&
+    Number.isInteger(parsedMillions) &&
     parsedMillions >= 1 &&
-    parsedMillions <= 1_000_000_000;
+    parsedMillions <= MAX_MILLIONS_PER_CHECKOUT;
+  const exceedsSingleCheckoutCap =
+    trimmedInput.length > 0 &&
+    Number.isInteger(parsedMillions) &&
+    parsedMillions > MAX_MILLIONS_PER_CHECKOUT;
   const totalTokensToAdd = validQuantity
     ? parsedMillions * TOKENS_PER_PURCHASE_PACK
     : 0;
   const totalUsd = validQuantity ? parsedMillions * USD_PER_MILLION_TOKENS : 0;
 
-  const handlePurchase = async (e: React.FormEvent) => {
+  const handleStartCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!validQuantity || purchasing) return;
-    setPurchasing(true);
+    if (!validQuantity || creatingSession || verifyingSession) return;
+    setCreatingSession(true);
     setError(null);
+    setInfoNotice(null);
     setReceiptNotice(null);
 
     try {
-      const res = await fetch('/api/tokens/purchase', {
+      const res = await fetch('/api/tokens/checkout-session', {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -98,28 +305,41 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
         },
         body: JSON.stringify({ millions: parsedMillions }),
       });
-      const json = await res.json();
+      const json = (await res.json()) as {
+        error?: string;
+        sessionId?: string;
+        checkoutUrl?: string;
+        millions?: number;
+        tokensAdded?: number;
+        amountUsdCents?: number;
+      };
       if (!res.ok) {
-        throw new Error(json.error || 'Token purchase failed.');
+        throw new Error(json.error || 'Could not start Stripe checkout.');
       }
-      const nextBal = Number(json.tokenBalance ?? balance);
-      setBalance(nextBal);
-      onBalanceUpdated(nextBal);
-      if (json.transaction) {
-        setTransactions((prev) => [json.transaction, ...prev]);
-        setReceiptNotice(
-          `Credited ${json.transaction.tokensDelta.toLocaleString()} tokens ($${(
-            (json.transaction.amountUsdCents || 0) / 100
-          ).toLocaleString(undefined, {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2,
-          })} USD) · Ref ${json.transaction.referenceId}`
-        );
+      if (!json.sessionId || !isSafeStripeCheckoutUrl(json.checkoutUrl)) {
+        throw new Error('Stripe returned an invalid checkout URL.');
+      }
+
+      const nextPending: PendingCheckoutSession = {
+        sessionId: json.sessionId,
+        checkoutUrl: json.checkoutUrl,
+        millions: Number(json.millions ?? parsedMillions),
+        tokensAdded: Number(json.tokensAdded ?? totalTokensToAdd),
+        amountUsdCents: Number(json.amountUsdCents ?? totalUsd * 100),
+      };
+
+      if (isRunningInIframe()) {
+        openedExternalCheckoutRef.current = false;
+        setPendingCheckout(nextPending);
+      } else {
+        window.location.assign(nextPending.checkoutUrl);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Token purchase failed.');
+      setError(
+        err instanceof Error ? err.message : 'Could not start Stripe checkout.'
+      );
     } finally {
-      setPurchasing(false);
+      setCreatingSession(false);
     }
   };
 
@@ -145,7 +365,7 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
               id="token-wallet-heading"
               className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100"
             >
-              Token Wallet &amp; Top-Up
+              Token Wallet &amp; Stripe Top-Up
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Every new Individual &amp; Institutional account starts with{' '}
@@ -184,12 +404,31 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
           </div>
         </div>
 
+        {stripeConfigured === false && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-3 rounded-lg"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              Stripe checkout is currently unavailable. Please contact your
+              platform administrator to enable token top-ups.
+            </span>
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
             className="text-xs font-medium text-red-700 dark:text-red-400 bg-red-50/80 dark:bg-red-950/30 px-4 py-2.5 rounded-lg"
           >
             {error}
+          </div>
+        )}
+
+        {infoNotice && (
+          <div className="text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100/80 dark:bg-slate-900 px-4 py-2.5 rounded-lg">
+            {infoNotice}
           </div>
         )}
 
@@ -200,80 +439,175 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
           </div>
         )}
 
-        {/* Purchase Form */}
-        <form onSubmit={handlePurchase} className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-              Buy Additional Tokens (Unlimited Quantity)
-            </span>
-            <div className="flex flex-wrap items-center gap-3 text-xs">
-              {PRESET_PACK_MILLIONS.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setMillionsInput(String(m))}
-                  className={`font-mono-tabular transition-colors ${
-                    parsedMillions === m
-                      ? 'font-semibold text-blue-700 dark:text-blue-400 underline'
-                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {m}M (${m * USD_PER_MILLION_TOKENS})
-                </button>
-              ))}
-            </div>
+        {verifyingSession && !pendingCheckout && (
+          <div className="flex items-center gap-2 text-xs text-blue-700 dark:text-blue-400">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            Confirming your Stripe payment...
           </div>
+        )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-            <div className="sm:col-span-5">
-              <label
-                htmlFor="token-millions-input"
-                className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
+        {/* Purchase Form or Ready Stripe Checkout Link (Iframe-Safe) */}
+        {pendingCheckout ? (
+          <div className="space-y-4 rounded-xl bg-slate-50 dark:bg-slate-900/70 p-4 sm:p-5 border border-slate-200 dark:border-slate-800">
+            <div className="space-y-1">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Stripe Checkout Session Ready
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Complete payment of{' '}
+                <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
+                  ${formatUsdFromCents(pendingCheckout.amountUsdCents)} USD
+                </span>{' '}
+                for{' '}
+                <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
+                  {pendingCheckout.tokensAdded.toLocaleString()} tokens
+                </span>{' '}
+                in a new secure Stripe tab. Return here afterward to confirm
+                your balance.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <a
+                href={pendingCheckout.checkoutUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => {
+                  openedExternalCheckoutRef.current = true;
+                }}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
               >
-                Number of 1,000,000-token packs
-              </label>
-              <input
-                id="token-millions-input"
-                type="number"
-                min={1}
-                step={1}
-                required
-                value={millionsInput}
-                onChange={(e) => setMillionsInput(e.target.value)}
-                className="w-full rounded-lg bg-slate-100/80 dark:bg-slate-900 px-3.5 py-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/40"
-              />
-            </div>
-
-            <div className="sm:col-span-4 text-xs space-y-0.5 py-1">
-              <div className="text-slate-500 dark:text-slate-400">
-                Tokens:{' '}
-                <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
-                  {totalTokensToAdd.toLocaleString()}
-                </span>
-              </div>
-              <div className="text-slate-500 dark:text-slate-400">
-                Total Price:{' '}
-                <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
-                  ${totalUsd.toLocaleString()}.00 USD
-                </span>
-              </div>
-            </div>
-
-            <div className="sm:col-span-3">
+                Open Stripe Checkout ($
+                {formatUsdFromCents(pendingCheckout.amountUsdCents)})
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
               <button
-                type="submit"
-                disabled={!validQuantity || purchasing}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+                type="button"
+                disabled={verifyingSession}
+                onClick={() => verifyCheckoutSession(pendingCheckout.sessionId)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-50 transition-colors whitespace-nowrap"
               >
-                {purchasing ? (
+                {verifyingSession ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  `Buy $${totalUsd.toLocaleString()}`
+                  <RefreshCw className="w-3.5 h-3.5" />
                 )}
+                {verifyingSession ? 'Checking...' : 'I Paid · Check Status'}
+              </button>
+              <button
+                type="button"
+                disabled={verifyingSession}
+                onClick={() => {
+                  openedExternalCheckoutRef.current = false;
+                  setPendingCheckout(null);
+                  setInfoNotice(null);
+                }}
+                className="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 transition-colors ml-auto"
+              >
+                Change amount
               </button>
             </div>
           </div>
-        </form>
+        ) : (
+          <form onSubmit={handleStartCheckout} className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Buy Additional Tokens
+              </span>
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                {PRESET_PACK_MILLIONS.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setMillionsInput(String(m))}
+                    className={`font-mono-tabular transition-colors ${
+                      validQuantity && parsedMillions === m
+                        ? 'font-semibold text-blue-700 dark:text-blue-400 underline'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {m}M (${m * USD_PER_MILLION_TOKENS})
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+              <div className="sm:col-span-4">
+                <label
+                  htmlFor="token-millions-input"
+                  className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1"
+                >
+                  Number of 1M-token packs
+                </label>
+                <input
+                  id="token-millions-input"
+                  type="number"
+                  min={1}
+                  max={MAX_MILLIONS_PER_CHECKOUT}
+                  step={1}
+                  required
+                  value={millionsInput}
+                  onChange={(e) => setMillionsInput(e.target.value)}
+                  className="w-full rounded-lg bg-slate-100/80 dark:bg-slate-900 px-3.5 py-2.5 text-sm font-mono-tabular text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/40"
+                />
+              </div>
+
+              <div className="sm:col-span-4 text-xs space-y-0.5 py-1">
+                <div className="text-slate-500 dark:text-slate-400">
+                  Tokens:{' '}
+                  <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
+                    {totalTokensToAdd.toLocaleString()}
+                  </span>
+                </div>
+                <div className="text-slate-500 dark:text-slate-400">
+                  Total:{' '}
+                  <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
+                    ${totalUsd.toLocaleString()}.00 USD
+                  </span>
+                </div>
+              </div>
+
+              <div className="sm:col-span-4">
+                <button
+                  type="submit"
+                  disabled={
+                    !validQuantity ||
+                    creatingSession ||
+                    verifyingSession ||
+                    stripeConfigured === false
+                  }
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap"
+                >
+                  {creatingSession ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Connecting...
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-3.5 h-3.5" />
+                      Pay ${totalUsd.toLocaleString()} with Stripe
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {exceedsSingleCheckoutCap ? (
+              <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                Stripe supports up to{' '}
+                {MAX_MILLIONS_PER_CHECKOUT.toLocaleString()}M tokens ($999,999
+                USD) per checkout. Complete multiple checkouts for larger
+                totals.
+              </p>
+            ) : (
+              <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                Tokens are credited automatically after Stripe verifies payment
+                {stripeMode === 'test' ? ' (Stripe test mode)' : ''}.
+              </p>
+            )}
+          </form>
+        )}
 
         {/* Transaction Ledger */}
         <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">

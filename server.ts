@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import type Stripe from 'stripe';
 import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
@@ -19,12 +20,15 @@ import {
   claimInitialAdminAccount,
   clearSessionCookie,
   completePasswordReset,
+  completeVerifiedOrcidLogin,
   getAdminOverview,
   getAuthGatewayStatus,
   getPublicPolicySummary,
   hasTrustedCsrfOrigin,
+  isHttpsRequest,
+  isSessionSecretConfigured,
   loginWithCredentials,
-  loginWithFederatedIdentity,
+  parseCookies,
   registerResearcherAccount,
   requestPasswordReset,
   requireAdmin,
@@ -36,10 +40,26 @@ import {
   verifyMfaChallenge,
   type AuthenticatedRequest,
 } from './server/auth.ts';
+import { isDeliverableEmail, isEmailConfigured } from './server/email.ts';
+import {
+  ORCID_AUTHORIZE_URL,
+  ORCID_CALLBACK_PATH,
+  ORCID_STATE_COOKIE_NAME,
+  ORCID_TOKEN_URL,
+  buildOrcidAuthorizeUrl,
+  consumeOrcidOAuthState,
+  createOrcidOAuthState,
+  exchangeOrcidCode,
+  isOrcidOauthConfigured,
+  renderOAuthCallbackHtml,
+} from './server/oauth.ts';
+import { checkRateLimit, getClientIp } from './server/rateLimit.ts';
 import {
   deleteUserDataset,
   deleteUserDocument,
   deleteUserDossier,
+  getStripeCheckoutOrder,
+  getTokenTransactionById,
   listUserDatasets,
   listUserDocuments,
   listUserDossiers,
@@ -50,11 +70,28 @@ import {
 import {
   chargeCompletedResearchTokens,
   estimateResearchTokenCost,
+  expireOrFailStripeOrder,
+  fulfillVerifiedStripePayment,
   getUserTokenWallet,
-  purchaseUserTokens,
+  MAX_MILLIONS_PER_CHECKOUT,
+  recordPendingStripeCheckoutOrder,
+  stripeTransactionIdForSession,
   TOKENS_PER_PURCHASE_PACK,
   USD_CENTS_PER_MILLION_TOKENS,
+  validateCheckoutMillions,
 } from './server/tokens.ts';
+import {
+  formatStripeError,
+  getPublicAppOrigin,
+  getStripeClient,
+  getStripeMode,
+  getStripeWebhookEndpointUrl,
+  getStripeWebhookSecret,
+  isStripeConfigured,
+  isStripeWebhookConfigured,
+  isValidStripeSessionId,
+  resolveTrustedAppOrigin,
+} from './server/stripe.ts';
 import { AFRICAN_COUNTRIES } from './src/data/africanCountries.ts';
 import type {
   AuthAccessTier,
@@ -71,7 +108,138 @@ async function startServer() {
   app.set('trust proxy', 1);
   const PORT = Number(process.env.PORT || 3000);
 
+  // Stripe webhook MUST read the raw request body before express.json() parses it.
+  app.post(
+    '/api/stripe/webhook',
+    express.raw({ type: 'application/json', limit: '1mb' }),
+    (req, res) => {
+      const stripe = getStripeClient();
+      const webhookSecret = getStripeWebhookSecret();
+      if (!stripe || !isStripeWebhookConfigured()) {
+        res.status(503).json({ error: 'Stripe webhook endpoint is not configured.' });
+        return;
+      }
+
+      const signature = req.headers['stripe-signature'];
+      if (typeof signature !== 'string' || !signature.trim()) {
+        res.status(400).json({ error: 'Missing stripe-signature header.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body)) {
+        res.status(400).json({ error: 'Webhook requires a raw JSON body.' });
+        return;
+      }
+
+      let event: Stripe.Event;
+      try {
+        event = stripe.webhooks.constructEvent(req.body, signature, webhookSecret);
+      } catch {
+        res.status(400).json({ error: 'Invalid Stripe webhook signature.' });
+        return;
+      }
+
+      try {
+        if (
+          event.type === 'checkout.session.completed' ||
+          event.type === 'checkout.session.async_payment_succeeded'
+        ) {
+          const session = event.data.object as Stripe.Checkout.Session;
+          if (
+            session.mode !== 'payment' ||
+            session.metadata?.product !== 'silacia_token_pack'
+          ) {
+            res.json({ received: true, ignored: true });
+            return;
+          }
+
+          if (session.payment_status !== 'paid') {
+            res.json({ received: true, pending: true });
+            return;
+          }
+
+          const metaUserId = session.metadata?.userId || '';
+          if (
+            !metaUserId ||
+            (session.client_reference_id &&
+              session.client_reference_id !== metaUserId)
+          ) {
+            res.status(400).json({ error: 'Invalid checkout session metadata.' });
+            return;
+          }
+
+          const paymentIntentId =
+            typeof session.payment_intent === 'string'
+              ? session.payment_intent
+              : session.payment_intent?.id ?? null;
+
+          const fulfilled = fulfillVerifiedStripePayment({
+            stripeSessionId: session.id,
+            userId: metaUserId,
+            paymentIntentId,
+            amountTotalCents: Number(session.amount_total ?? -1),
+            currency: String(session.currency || ''),
+            paymentStatus: String(session.payment_status || ''),
+          });
+
+          if ('error' in fulfilled) {
+            if (fulfilled.status === 404) {
+              res.json({ received: true, ignored: 'order_not_found' });
+              return;
+            }
+            res.status(fulfilled.status).json({ error: fulfilled.error });
+            return;
+          }
+
+          res.json({
+            received: true,
+            fulfilled: true,
+            alreadyFulfilled: fulfilled.alreadyFulfilled,
+          });
+          return;
+        }
+
+        if (event.type === 'checkout.session.expired') {
+          const session = event.data.object as Stripe.Checkout.Session;
+          if (session.id) expireOrFailStripeOrder(session.id, 'expired');
+          res.json({ received: true });
+          return;
+        }
+
+        if (event.type === 'checkout.session.async_payment_failed') {
+          const session = event.data.object as Stripe.Checkout.Session;
+          if (session.id) expireOrFailStripeOrder(session.id, 'failed');
+          res.json({ received: true });
+          return;
+        }
+
+        res.json({ received: true });
+      } catch (err) {
+        console.error('Stripe webhook processing error:', err instanceof Error ? err.message : 'unknown');
+        res.status(500).json({ error: 'Failed to process Stripe webhook.' });
+      }
+    }
+  );
+
   app.use(express.json({ limit: '18mb' }));
+
+  const enforceRateLimit = (
+    req: express.Request,
+    res: express.Response,
+    bucket: string,
+    limit: number,
+    windowMs: number
+  ): boolean => {
+    const result = checkRateLimit({ key: bucket, limit, windowMs });
+    if (!result.allowed) {
+      res.setHeader('Retry-After', String(result.retryAfterSec));
+      res.status(429).json({
+        error: 'Too many requests. Please wait a moment and try again.',
+      });
+      return false;
+    }
+    return true;
+  };
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -81,6 +249,11 @@ async function startServer() {
         process.env.GEMINI_API_KEY &&
           process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
       ),
+      stripeConfigured: isStripeConfigured(),
+      stripeWebhookConfigured: isStripeWebhookConfigured(),
+      sessionSecretConfigured: isSessionSecretConfigured(),
+      emailConfigured: isEmailConfigured(),
+      orcidOauthConfigured: isOrcidOauthConfigured(),
     });
   });
 
@@ -90,7 +263,10 @@ async function startServer() {
   });
 
   app.post('/api/auth/admin/claim', (req, res) => {
-    const body = req.body as {
+    if (!enforceRateLimit(req, res, `claim:${getClientIp(req)}`, 10, 3600_000)) {
+      return;
+    }
+    const body = (req.body || {}) as {
       fullName?: string;
       email?: string;
       password?: string;
@@ -98,11 +274,11 @@ async function startServer() {
       country?: string;
     };
     const result = claimInitialAdminAccount({
-      fullName: body.fullName || '',
-      email: body.email || '',
-      password: body.password || '',
-      organisation: body.organisation || '',
-      country: body.country,
+      fullName: String(body.fullName || ''),
+      email: String(body.email || ''),
+      password: String(body.password || ''),
+      organisation: String(body.organisation || ''),
+      country: typeof body.country === 'string' ? body.country : undefined,
     });
     if ('error' in result) {
       res.status(result.status).json({ error: result.error });
@@ -113,7 +289,10 @@ async function startServer() {
   });
 
   app.post('/api/auth/register', (req, res) => {
-    const body = req.body as {
+    if (!enforceRateLimit(req, res, `reg:${getClientIp(req)}`, 20, 3600_000)) {
+      return;
+    }
+    const body = (req.body || {}) as {
       fullName?: string;
       email?: string;
       password?: string;
@@ -122,18 +301,19 @@ async function startServer() {
       role?: ResearchRoleOption;
       orcidId?: string;
       orcidVerifiedName?: string;
-      accessTier?: AuthAccessTier;
     };
     const result = registerResearcherAccount({
-      fullName: body.fullName || '',
-      email: body.email || '',
-      password: body.password || '',
-      country: body.country || 'Kenya',
-      organisation: body.organisation || '',
+      fullName: String(body.fullName || ''),
+      email: String(body.email || ''),
+      password: String(body.password || ''),
+      country: String(body.country || 'South Africa'),
+      organisation: String(body.organisation || ''),
       role: body.role || 'Academic researcher',
-      orcidId: body.orcidId,
-      orcidVerifiedName: body.orcidVerifiedName,
-      accessTier: body.accessTier,
+      orcidId: typeof body.orcidId === 'string' ? body.orcidId : undefined,
+      orcidVerifiedName:
+        typeof body.orcidVerifiedName === 'string'
+          ? body.orcidVerifiedName
+          : undefined,
     });
     if ('error' in result) {
       res.status(result.status).json({ error: result.error });
@@ -143,19 +323,28 @@ async function startServer() {
     res.json({ ...result, policy: getPublicPolicySummary() });
   });
 
-  app.post('/api/auth/login', (req, res) => {
-    const body = req.body as {
+  app.post('/api/auth/login', async (req, res) => {
+    const ip = getClientIp(req);
+    if (!enforceRateLimit(req, res, `login_ip:${ip}`, 30, 900_000)) {
+      return;
+    }
+    const body = (req.body || {}) as {
       email?: string;
       password?: string;
       accessTier?: AuthAccessTier;
-      organisationDomain?: string;
       rememberMe?: boolean;
     };
-    const result = loginWithCredentials({
-      email: body.email || '',
-      password: body.password || '',
+    const normalizedEmail = String(body.email || '').trim().toLowerCase();
+    if (
+      normalizedEmail &&
+      !enforceRateLimit(req, res, `login_email:${normalizedEmail}`, 15, 900_000)
+    ) {
+      return;
+    }
+    const result = await loginWithCredentials({
+      email: normalizedEmail,
+      password: String(body.password || ''),
       accessTier: body.accessTier || 'individual',
-      organisationDomain: body.organisationDomain,
     });
     if ('error' in result) {
       res.status(result.status).json({ error: result.error });
@@ -168,14 +357,17 @@ async function startServer() {
   });
 
   app.post('/api/auth/mfa/verify', (req, res) => {
-    const body = req.body as {
+    if (!enforceRateLimit(req, res, `mfa:${getClientIp(req)}`, 20, 900_000)) {
+      return;
+    }
+    const body = (req.body || {}) as {
       challengeId?: string;
       code?: string;
       rememberMe?: boolean;
     };
     const result = verifyMfaChallenge({
-      challengeId: body.challengeId || '',
-      code: body.code || '',
+      challengeId: String(body.challengeId || ''),
+      code: String(body.code || ''),
     });
     if ('error' in result) {
       res.status(result.status).json({ error: result.error });
@@ -185,65 +377,142 @@ async function startServer() {
     res.json({ ...result, policy: getPublicPolicySummary() });
   });
 
-  app.post('/api/auth/sso', (req, res) => {
-    const body = req.body as {
-      provider?: 'institutional_sso' | 'orcid';
-      email?: string;
-      fullName?: string;
-      organisation?: string;
-      country?: string;
-      orcidId?: string;
-      orcidVerifiedName?: string;
-      domain?: string;
-    };
-    if (
-      !body.provider ||
-      !['institutional_sso', 'orcid'].includes(body.provider)
-    ) {
-      res.status(400).json({ error: 'Unsupported identity provider.' });
+  // Unverified client-asserted SSO/ORCID logins are permanently disabled.
+  app.post('/api/auth/sso', (_req, res) => {
+    res.status(503).json({
+      error:
+        'External Institutional SSO (SAML 2.0 / OIDC) is not configured yet. Sign in with your institutional email and password instead.',
+    });
+  });
+
+  // Verified ORCID OAuth 2.0 popup flow (active when ORCID_CLIENT_ID & ORCID_CLIENT_SECRET are set).
+  app.get('/api/auth/orcid/url', (req, res) => {
+    if (!enforceRateLimit(req, res, `orcid_url:${getClientIp(req)}`, 30, 900_000)) {
       return;
     }
-    const result = loginWithFederatedIdentity({
-      provider: body.provider,
-      email: body.email,
-      fullName: body.fullName,
-      organisation: body.organisation,
-      country: body.country,
-      orcidId: body.orcidId,
-      orcidVerifiedName: body.orcidVerifiedName,
-      domain: body.domain,
+    if (!isOrcidOauthConfigured()) {
+      res.status(503).json({
+        error: 'ORCID OAuth sign-in is not configured on this server.',
+      });
+      return;
+    }
+    const origin = resolveTrustedAppOrigin(req);
+    const redirectUri = `${origin}${ORCID_CALLBACK_PATH}`;
+    const { state, nonce } = createOrcidOAuthState(redirectUri);
+    const https = isHttpsRequest(req);
+    res.cookie(ORCID_STATE_COOKIE_NAME, nonce, {
+      httpOnly: true,
+      secure: https,
+      sameSite: https ? 'none' : 'lax',
+      path: ORCID_CALLBACK_PATH,
+      maxAge: 10 * 60 * 1000,
     });
+    res.json({ url: buildOrcidAuthorizeUrl({ redirectUri, state }) });
+  });
+
+  const handleOrcidCallback = async (
+    req: express.Request,
+    res: express.Response
+  ) => {
+    const https = isHttpsRequest(req);
+    res.clearCookie(ORCID_STATE_COOKIE_NAME, {
+      httpOnly: true,
+      secure: https,
+      sameSite: https ? 'none' : 'lax',
+      path: ORCID_CALLBACK_PATH,
+    });
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+
+    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+    if (oauthError) {
+      res
+        .status(400)
+        .send(renderOAuthCallbackHtml(false, 'ORCID sign-in was cancelled or denied.'));
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieNonce = cookies[ORCID_STATE_COOKIE_NAME];
+
+    const stateCheck = consumeOrcidOAuthState(state, cookieNonce);
+    if (!code || !stateCheck.valid) {
+      res
+        .status(400)
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            'ORCID sign-in session could not be verified. Please try again.'
+          )
+        );
+      return;
+    }
+
+    try {
+      const exchanged = await exchangeOrcidCode({
+        code,
+        redirectUri: stateCheck.redirectUri,
+      });
+      if (!exchanged.ok) {
+        res.status(400).send(renderOAuthCallbackHtml(false, exchanged.error));
+        return;
+      }
+      const loginResult = completeVerifiedOrcidLogin({
+        orcidId: exchanged.orcidId,
+        verifiedName: exchanged.verifiedName,
+      });
+      if ('error' in loginResult) {
+        res
+          .status(loginResult.status >= 500 ? 500 : loginResult.status)
+          .send(renderOAuthCallbackHtml(false, loginResult.error));
+        return;
+      }
+      setSessionCookie(req, res, loginResult.token, true, { partitioned: false });
+      res.status(200).send(renderOAuthCallbackHtml(true));
+    } catch {
+      res
+        .status(500)
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            'An unexpected error occurred while completing ORCID sign-in.'
+          )
+        );
+    }
+  };
+
+  app.get(ORCID_CALLBACK_PATH, handleOrcidCallback);
+  app.get(`${ORCID_CALLBACK_PATH}/`, handleOrcidCallback);
+
+  app.post('/api/auth/forgot-password', async (req, res) => {
+    if (!enforceRateLimit(req, res, `forgot:${getClientIp(req)}`, 10, 900_000)) {
+      return;
+    }
+    const { email } = (req.body || {}) as { email?: string };
+    if (!email || typeof email !== 'string' || !email.includes('@')) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    const result = await requestPasswordReset(email, resolveTrustedAppOrigin(req));
     if ('error' in result) {
       res.status(result.status).json({ error: result.error });
       return;
     }
-    if ('mfaRequired' in result && result.mfaRequired) {
-      res.json(result);
-      return;
-    }
-    if ('token' in result && result.token) {
-      setSessionCookie(req, res, result.token, true);
-    }
-    res.json({ ...result, policy: getPublicPolicySummary() });
-  });
-
-  app.post('/api/auth/forgot-password', (req, res) => {
-    const { email } = req.body as { email?: string };
-    if (!email || !email.includes('@')) {
-      res.status(400).json({ error: 'Enter a valid email address.' });
-      return;
-    }
-    res.json(requestPasswordReset(email));
+    res.json(result);
   });
 
   app.post('/api/auth/reset-password', (req, res) => {
-    const { token, newPassword } = req.body as {
+    if (!enforceRateLimit(req, res, `reset:${getClientIp(req)}`, 15, 900_000)) {
+      return;
+    }
+    const { token, newPassword } = (req.body || {}) as {
       token?: string;
       newPassword?: string;
     };
     const result = completePasswordReset({
-      token: token || '',
-      newPassword: newPassword || '',
+      token: String(token || ''),
+      newPassword: String(newPassword || ''),
     });
     if ('error' in result) {
       res.status(result.status).json({ error: result.error });
@@ -253,7 +522,10 @@ async function startServer() {
   });
 
   app.post('/api/auth/orcid/verify', async (req, res) => {
-    const { orcidId } = req.body as { orcidId?: string };
+    if (!enforceRateLimit(req, res, `orcid_ver:${getClientIp(req)}`, 30, 900_000)) {
+      return;
+    }
+    const { orcidId } = (req.body || {}) as { orcidId?: string };
     const cleaned = (orcidId || '').trim().toUpperCase();
     if (!/^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/.test(cleaned)) {
       res.status(400).json({
@@ -334,9 +606,13 @@ async function startServer() {
         organisation?: string;
         country?: string;
       };
-      const updated = updateUserProfile(req.authUser!.id, body);
+      const updated = updateUserProfile(req.authUser!.id, (body || {}));
       if (!updated) {
         res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+      if ('error' in updated) {
+        res.status(updated.status).json({ error: updated.error });
         return;
       }
       res.json({ user: updated, policy: getPublicPolicySummary() });
@@ -362,7 +638,24 @@ async function startServer() {
     requireAuth,
     requireAdmin,
     (_req: AuthenticatedRequest, res) => {
-      res.json(getAdminOverview());
+      res.json({
+        ...getAdminOverview(),
+        configuration: {
+          publicOrigin: getPublicAppOrigin(),
+          stripeWebhookUrl: getStripeWebhookEndpointUrl(),
+          stripeConfigured: isStripeConfigured(),
+          stripeWebhookConfigured: isStripeWebhookConfigured(),
+          stripeMode: getStripeMode(),
+          sessionSecretConfigured: isSessionSecretConfigured(),
+          emailConfigured: isEmailConfigured(),
+          orcidOauthConfigured: isOrcidOauthConfigured(),
+          orcidAuthorizeUrl: ORCID_AUTHORIZE_URL,
+          orcidTokenUrl: ORCID_TOKEN_URL,
+          orcidCallbackUrl: `${getPublicAppOrigin()}${ORCID_CALLBACK_PATH}`,
+          institutionalSsoConfigured: false,
+          databaseMode: 'local_sqlite',
+        },
+      });
     }
   );
 
@@ -394,7 +687,18 @@ async function startServer() {
     requireAuth,
     requireAdmin,
     (req: AuthenticatedRequest, res) => {
-      const policy = adminUpdatePolicy(req.body || {});
+      const body = (req.body || {}) as {
+        requireInstitutionalMfa?: unknown;
+        allowSelfRegistration?: unknown;
+        enforceOrcidForPublish?: unknown;
+        defaultDataResidency?: unknown;
+      };
+      const policy = adminUpdatePolicy({
+        requireInstitutionalMfa: body.requireInstitutionalMfa,
+        allowSelfRegistration: body.allowSelfRegistration,
+        enforceOrcidForPublish: body.enforceOrcidForPublish,
+        defaultDataResidency: body.defaultDataResidency,
+      });
       res.json({ policy });
     }
   );
@@ -434,7 +738,7 @@ async function startServer() {
     }
   );
 
-  // --- Token Wallet & Top-Up Billing Endpoints ($3 per 1M tokens) ---
+  // --- Token Wallet & Stripe Checkout Billing Endpoints ($3 per 1M tokens) ---
   app.get(
     '/api/tokens/wallet',
     requireAuth,
@@ -449,31 +753,246 @@ async function startServer() {
         pricing: {
           tokensPerPack: TOKENS_PER_PURCHASE_PACK,
           usdPerPack: USD_CENTS_PER_MILLION_TOKENS / 100,
+          maxMillionsPerCheckout: MAX_MILLIONS_PER_CHECKOUT,
+        },
+        stripe: {
+          configured: isStripeConfigured(),
+          webhookConfigured: isStripeWebhookConfigured(),
+          mode: getStripeMode(),
         },
       });
     }
   );
 
   app.post(
-    '/api/tokens/purchase',
+    '/api/tokens/checkout-session',
     requireAuth,
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
+      if (
+        !enforceRateLimit(req, res, `checkout:${getClientIp(req)}`, 30, 900_000)
+      ) {
+        return;
+      }
       const authHeader = req.headers.authorization || '';
       if (!authHeader.startsWith('Bearer ') && !hasTrustedCsrfOrigin(req)) {
-        res.status(403).json({ error: 'Untrusted cross-origin purchase request.' });
+        res.status(403).json({ error: 'Untrusted cross-origin checkout request.' });
         return;
       }
-      const { millions } = req.body as { millions?: number };
-      const result = purchaseUserTokens({
-        userId: req.authUser!.id,
-        accessTier: req.authUser!.accessTier,
-        millions: Number(millions),
-      });
-      if ('error' in result) {
-        res.status(result.status).json({ error: result.error });
+
+      const user = req.authUser!;
+      if (user.accessTier === 'administrator') {
+        res.status(400).json({
+          error:
+            'Administrator governance accounts have unlimited access and do not purchase tokens.',
+        });
         return;
       }
-      res.json(result);
+
+      const { millions } = (req.body || {}) as { millions?: unknown };
+      const validated = validateCheckoutMillions(millions);
+      if ('error' in validated) {
+        res.status(validated.status).json({ error: validated.error });
+        return;
+      }
+
+      if (!Number.isSafeInteger((user.tokenBalance ?? 0) + validated.tokensAdded)) {
+        res.status(400).json({ error: 'Requested token quantity exceeds wallet limit.' });
+        return;
+      }
+
+      const stripe = getStripeClient();
+      if (!stripe) {
+        res.status(503).json({
+          error:
+            'Stripe checkout is currently unavailable. Please contact the platform administrator.',
+        });
+        return;
+      }
+
+      const appOrigin = resolveTrustedAppOrigin(req);
+      const hasDeliverableEmail = isDeliverableEmail(user.email);
+
+      try {
+        const session = await stripe.checkout.sessions.create({
+          mode: 'payment',
+          line_items: [
+            {
+              price_data: {
+                currency: 'usd',
+                unit_amount: USD_CENTS_PER_MILLION_TOKENS,
+                product_data: {
+                  name: 'SILACIA Research Tokens (1,000,000)',
+                  description:
+                    '1,000,000 research tokens for SILACIA Command Centre investigations ($3.00 USD per 1M).',
+                },
+              },
+              quantity: validated.millions,
+            },
+          ],
+          client_reference_id: user.id,
+          ...(hasDeliverableEmail ? { customer_email: user.email } : {}),
+          metadata: {
+            product: 'silacia_token_pack',
+            userId: user.id,
+            millions: String(validated.millions),
+            tokens: String(validated.tokensAdded),
+            expectedUsdCents: String(validated.amountUsdCents),
+          },
+          success_url: `${appOrigin}/command-centre?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+          cancel_url: `${appOrigin}/command-centre?checkout=cancelled`,
+        });
+
+        if (!session.url || !session.url.startsWith('https://checkout.stripe.com/')) {
+          res.status(502).json({
+            error: 'Stripe did not return a valid hosted checkout URL.',
+          });
+          return;
+        }
+
+        recordPendingStripeCheckoutOrder({
+          stripeSessionId: session.id,
+          userId: user.id,
+          millions: validated.millions,
+          tokensAdded: validated.tokensAdded,
+          amountUsdCents: validated.amountUsdCents,
+        });
+
+        res.json({
+          sessionId: session.id,
+          checkoutUrl: session.url,
+          millions: validated.millions,
+          tokensAdded: validated.tokensAdded,
+          amountUsdCents: validated.amountUsdCents,
+        });
+      } catch (err) {
+        const errType =
+          typeof err === 'object' && err !== null && 'type' in err
+            ? String((err as { type?: unknown }).type)
+            : 'unknown';
+        console.error('Stripe checkout session error:', errType);
+        const formatted = formatStripeError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/tokens/checkout-session/verify',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      if (
+        !enforceRateLimit(
+          req,
+          res,
+          `checkout_ver:${getClientIp(req)}`,
+          60,
+          900_000
+        )
+      ) {
+        return;
+      }
+      const authHeader = req.headers.authorization || '';
+      if (!authHeader.startsWith('Bearer ') && !hasTrustedCsrfOrigin(req)) {
+        res.status(403).json({ error: 'Untrusted cross-origin verify request.' });
+        return;
+      }
+
+      const { sessionId: rawSessionId } = (req.body || {}) as { sessionId?: unknown };
+      if (!isValidStripeSessionId(rawSessionId)) {
+        res.status(400).json({ error: 'Invalid Stripe checkout session ID.' });
+        return;
+      }
+      const sessionId = rawSessionId.trim();
+      const user = req.authUser!;
+
+      const order = getStripeCheckoutOrder(sessionId);
+      if (!order || order.userId !== user.id) {
+        res.status(404).json({ error: 'Checkout session not found.' });
+        return;
+      }
+
+      if (order.status === 'fulfilled') {
+        res.json({
+          status: 'fulfilled',
+          alreadyFulfilled: true,
+          tokenBalance: user.tokenBalance,
+          transaction: getTokenTransactionById(
+            stripeTransactionIdForSession(sessionId)
+          ),
+        });
+        return;
+      }
+
+      if (order.status === 'expired' || order.status === 'failed') {
+        res.json({ status: order.status });
+        return;
+      }
+
+      const stripe = getStripeClient();
+      if (!stripe) {
+        res.status(503).json({ error: 'Stripe is not configured.' });
+        return;
+      }
+
+      try {
+        const session = await stripe.checkout.sessions.retrieve(sessionId);
+        const ownerMatches =
+          session.mode === 'payment' &&
+          session.metadata?.product === 'silacia_token_pack' &&
+          session.metadata?.userId === user.id &&
+          (!session.client_reference_id ||
+            session.client_reference_id === user.id);
+
+        if (!ownerMatches) {
+          res.status(404).json({ error: 'Checkout session not found.' });
+          return;
+        }
+
+        if (session.payment_status === 'paid') {
+          const paymentIntentId =
+            typeof session.payment_intent === 'string'
+              ? session.payment_intent
+              : session.payment_intent?.id ?? null;
+
+          const fulfilled = fulfillVerifiedStripePayment({
+            stripeSessionId: session.id,
+            userId: user.id,
+            paymentIntentId,
+            amountTotalCents: Number(session.amount_total ?? -1),
+            currency: String(session.currency || ''),
+            paymentStatus: String(session.payment_status || ''),
+          });
+
+          if ('error' in fulfilled) {
+            res.status(fulfilled.status).json({ error: fulfilled.error });
+            return;
+          }
+
+          res.json({
+            status: 'fulfilled',
+            alreadyFulfilled: fulfilled.alreadyFulfilled,
+            tokenBalance: fulfilled.tokenBalance,
+            transaction: fulfilled.transaction,
+          });
+          return;
+        }
+
+        if (session.status === 'expired') {
+          expireOrFailStripeOrder(session.id, 'expired');
+          res.json({ status: 'expired' });
+          return;
+        }
+
+        res.json({ status: 'pending' });
+      } catch (err) {
+        const errType =
+          typeof err === 'object' && err !== null && 'type' in err
+            ? String((err as { type?: unknown }).type)
+            : 'unknown';
+        console.error('Stripe checkout verify error:', errType);
+        const formatted = formatStripeError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      }
     }
   );
 

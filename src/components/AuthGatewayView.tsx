@@ -1,9 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
-  Building2,
   Check,
-  CheckCircle2,
   Loader2,
   ShieldCheck,
   UserCheck,
@@ -76,11 +74,20 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   skipIntro = false,
   onOpenDocuments,
 }) => {
+  const initialResetTokenFromUrl = (() => {
+    try {
+      return (new URLSearchParams(window.location.search).get('reset_token') || '').trim();
+    } catch {
+      return '';
+    }
+  })();
+
   const initialModeFromUrl = (() => {
     if (initialUserForOnboarding) return 'onboarding' as const;
+    if (initialResetTokenFromUrl) return 'forgot' as const;
     try {
       const m = new URLSearchParams(window.location.search).get('auth');
-      if (m === 'signup' || m === 'forgot' || m === 'sso_prompt') return m;
+      if (m === 'signup' || m === 'forgot') return m;
     } catch {
       // ignore
     }
@@ -91,7 +98,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     !initialUserForOnboarding && !skipIntro && initialModeFromUrl === 'login'
   );
   const [gatewayMode, setGatewayMode] = useState<
-    'login' | 'signup' | 'forgot' | 'mfa' | 'sso_prompt' | 'onboarding'
+    'login' | 'signup' | 'forgot' | 'mfa' | 'onboarding'
   >(initialModeFromUrl);
 
   const [accessTier, setAccessTier] = useState<AuthAccessTier>('individual');
@@ -99,6 +106,8 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   const [adminClaimed, setAdminClaimed] = useState(false);
   const [allowSelfRegistration, setAllowSelfRegistration] = useState(true);
   const [requireInstitutionalMfa, setRequireInstitutionalMfa] = useState(false);
+  const [emailConfigured, setEmailConfigured] = useState(true);
+  const [orcidOauthConfigured, setOrcidOauthConfigured] = useState(false);
   const [directories, setDirectories] = useState<InstitutionSsoDirectory[]>([]);
 
   // Login form state
@@ -136,26 +145,22 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   const [regOrcidName, setRegOrcidName] = useState('');
   const [orcidVerifying, setOrcidVerifying] = useState(false);
 
-  // Federated identity modal/subpanel state
-  const [ssoProvider, setSsoProvider] = useState<
-    'institutional_sso' | 'orcid'
-  >('institutional_sso');
-  const [ssoEmail, setSsoEmail] = useState('');
-  const [ssoName, setSsoName] = useState('');
-  const [ssoOrcid, setSsoOrcid] = useState('');
-  const [ssoOrcidVerifiedName, setSsoOrcidVerifiedName] = useState('');
-
   // MFA challenge state
   const [mfaChallengeId, setMfaChallengeId] = useState('');
-  const [mfaPreviewCode, setMfaPreviewCode] = useState('');
   const [mfaCodeInput, setMfaCodeInput] = useState('');
 
   // Forgot password state
   const [resetEmail, setResetEmail] = useState('');
-  const [resetTokenInput, setResetTokenInput] = useState('');
-  const [resetPreviewToken, setResetPreviewToken] = useState('');
+  const [resetTokenInput, setResetTokenInput] = useState(initialResetTokenFromUrl);
+  const [showResetCompleteForm, setShowResetCompleteForm] = useState(
+    Boolean(initialResetTokenFromUrl)
+  );
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetNotice, setResetNotice] = useState('');
+
+  // ORCID OAuth popup tracking
+  const oauthPopupRef = useRef<Window | null>(null);
+  const oauthPollRef = useRef<number | null>(null);
 
   // Onboarding state
   const [pendingToken, setPendingToken] = useState(
@@ -186,15 +191,39 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [showIntro]);
 
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href);
+      let changed = false;
+      if (url.searchParams.has('reset_token')) {
+        url.searchParams.delete('reset_token');
+        changed = true;
+      }
+      if (url.searchParams.get('auth') === 'sso_prompt') {
+        url.searchParams.delete('auth');
+        changed = true;
+      }
+      if (changed) {
+        window.history.replaceState(
+          window.history.state,
+          '',
+          url.pathname + url.search
+        );
+      }
+    } catch {
+      // ignore history errors
+    }
+  }, []);
+
   const navigateGatewayMode = (
-    nextMode: 'login' | 'signup' | 'forgot' | 'mfa' | 'sso_prompt' | 'onboarding',
+    nextMode: 'login' | 'signup' | 'forgot' | 'mfa' | 'onboarding',
     push = true
   ) => {
     setGatewayMode(nextMode);
     if (!push) return;
     try {
       const url = new URL(window.location.href);
-      if (nextMode === 'signup' || nextMode === 'forgot' || nextMode === 'sso_prompt') {
+      if (nextMode === 'signup' || nextMode === 'forgot') {
         url.searchParams.set('auth', nextMode);
       } else {
         url.searchParams.delete('auth');
@@ -210,7 +239,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       if (initialUserForOnboarding) return;
       try {
         const m = new URLSearchParams(window.location.search).get('auth');
-        if (m === 'signup' || m === 'forgot' || m === 'sso_prompt') {
+        if (m === 'signup' || m === 'forgot') {
           setShowIntro(false);
           setGatewayMode(m);
         } else {
@@ -233,6 +262,8 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
         setAdminClaimed(Boolean(data.adminClaimed));
         setAllowSelfRegistration(data.allowSelfRegistration !== false);
         setRequireInstitutionalMfa(Boolean(data.requireInstitutionalMfa));
+        setEmailConfigured(data.emailConfigured !== false);
+        setOrcidOauthConfigured(Boolean(data.orcidOauthConfigured));
         if (Array.isArray(data.institutionDirectories)) {
           setDirectories(data.institutionDirectories);
           if (data.institutionDirectories[0]?.domain) {
@@ -298,7 +329,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
 
       if (data.mfaRequired) {
         setMfaChallengeId(data.challengeId);
-        setMfaPreviewCode(data.previewCode || '');
         setMfaCodeInput('');
         navigateGatewayMode('mfa', false);
         return;
@@ -421,41 +451,113 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     }
   };
 
-  const handleSsoSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const hydrateSessionAfterOAuth = async () => {
+    try {
+      const res = await fetch('/api/auth/session', {
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'SILACIA-App' },
+      });
+      const data = await res.json();
+      if (res.ok && data.authenticated && data.token && data.user) {
+        handleSessionEstablished(data.token, data.user, data.policy);
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    return () => {
+      if (oauthPollRef.current !== null) {
+        window.clearInterval(oauthPollRef.current);
+        oauthPollRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onMessage = async (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (!oauthPopupRef.current || event.source !== oauthPopupRef.current) return;
+      const payload = event.data as { type?: string; error?: string } | null;
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.type === 'OAUTH_AUTH_SUCCESS') {
+        oauthPopupRef.current = null;
+        if (oauthPollRef.current !== null) {
+          window.clearInterval(oauthPollRef.current);
+          oauthPollRef.current = null;
+        }
+        const ok = await hydrateSessionAfterOAuth();
+        if (!ok) {
+          setErrorMsg(
+            'ORCID verified, but the browser blocked the session cookie. Try opening SILACIA in a full tab.'
+          );
+        }
+        setSubmitting(false);
+      } else if (payload.type === 'OAUTH_AUTH_ERROR') {
+        oauthPopupRef.current = null;
+        if (oauthPollRef.current !== null) {
+          window.clearInterval(oauthPollRef.current);
+          oauthPollRef.current = null;
+        }
+        setErrorMsg(payload.error || 'ORCID sign-in failed.');
+        setSubmitting(false);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  });
+
+  const handleOrcidOAuthLogin = async () => {
+    if (!orcidOauthConfigured || submitting) return;
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/auth/sso', {
-        method: 'POST',
+      const res = await fetch('/api/auth/orcid/url', {
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: ssoProvider,
-          email: ssoEmail.trim() || undefined,
-          fullName: ssoName.trim() || undefined,
-          domain: ssoProvider === 'institutional_sso' ? instDomain : undefined,
-          orcidId: ssoProvider === 'orcid' ? ssoOrcid.trim() : undefined,
-          orcidVerifiedName:
-            ssoProvider === 'orcid' ? ssoOrcidVerifiedName : undefined,
-        }),
+        headers: { 'X-Requested-With': 'SILACIA-App' },
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Federated sign-in failed.');
-      if (data.mfaRequired) {
-        if (data.email) setEmail(data.email);
-        setMfaChallengeId(data.challengeId);
-        setMfaPreviewCode(data.previewCode || '');
-        setMfaCodeInput('');
-        navigateGatewayMode('mfa', false);
+      if (!res.ok || typeof data.url !== 'string') {
+        throw new Error(data.error || 'Unable to start ORCID sign-in.');
+      }
+      const parsed = new URL(data.url);
+      if (parsed.protocol !== 'https:' || parsed.hostname !== 'orcid.org') {
+        throw new Error('Unexpected ORCID authorization URL.');
+      }
+      const popup = window.open(
+        parsed.toString(),
+        'silacia_orcid_oauth',
+        'width=600,height=700'
+      );
+      if (!popup) {
+        setErrorMsg('Please allow popups for this site to sign in with ORCID.');
+        setSubmitting(false);
         return;
       }
-      handleSessionEstablished(data.token, data.user, data.policy);
+      oauthPopupRef.current = popup;
+      if (oauthPollRef.current !== null) {
+        window.clearInterval(oauthPollRef.current);
+      }
+      oauthPollRef.current = window.setInterval(async () => {
+        if (!oauthPopupRef.current || oauthPopupRef.current.closed) {
+          if (oauthPollRef.current !== null) {
+            window.clearInterval(oauthPollRef.current);
+            oauthPollRef.current = null;
+          }
+          if (oauthPopupRef.current) {
+            oauthPopupRef.current = null;
+            await hydrateSessionAfterOAuth();
+            setSubmitting(false);
+          }
+        }
+      }, 500);
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Federated sign-in failed.'
+        err instanceof Error ? err.message : 'Unable to start ORCID sign-in.'
       );
-    } finally {
       setSubmitting(false);
     }
   };
@@ -474,9 +576,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Reset request failed.');
       setResetNotice(data.message);
-      if (data.previewResetToken) {
-        setResetPreviewToken(data.previewResetToken);
-      }
+      setShowResetCompleteForm(true);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Reset request failed.');
     } finally {
@@ -502,7 +602,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       setResetNotice('Password updated. You may now sign in.');
       setResetTokenInput('');
       setResetNewPassword('');
-      setResetPreviewToken('');
+      setShowResetCompleteForm(false);
       navigateGatewayMode('login');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Password reset failed.');
@@ -550,11 +650,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     }
   };
 
-  const openSsoPrompt = (provider: 'institutional_sso' | 'orcid') => {
-    setErrorMsg(null);
-    setSsoProvider(provider);
-    navigateGatewayMode('sso_prompt');
-  };
+
 
   if (showIntro) {
     return (
@@ -773,19 +869,10 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                   Verify your session.
                 </h2>
                 <p className="text-sm text-slate-600">
-                  Enter the 6-digit verification code issued for{' '}
+                  Enter the 6-digit verification code sent to{' '}
                   <span className="font-medium text-[#101D32]">{email}</span>.
                 </p>
               </div>
-
-              {mfaPreviewCode && (
-                <div className="bg-white px-4 py-3 rounded-lg text-xs text-slate-600">
-                  Verification code (preview challenge):{' '}
-                  <span className="font-mono-tabular font-semibold text-[#101D32]">
-                    {mfaPreviewCode}
-                  </span>
-                </div>
-              )}
 
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1.5">
@@ -841,6 +928,14 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                 </p>
               </div>
 
+              {!emailConfigured && (
+                <div className="text-xs text-amber-800 bg-amber-50/90 px-4 py-3 rounded-lg">
+                  Automated password reset emails are not active yet. Contact{' '}
+                  <span className="font-medium">support@silacia.co.za</span> for
+                  assistance.
+                </div>
+              )}
+
               <form onSubmit={handleRequestReset} className="space-y-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1.5">
@@ -857,27 +952,21 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                 </div>
                 <button
                   type="submit"
-                  disabled={submitting}
-                  className="w-full px-5 py-2.5 text-sm font-semibold text-[#F5F6F8] bg-[#101D32] hover:bg-[#192b49] rounded-lg"
+                  disabled={submitting || !emailConfigured}
+                  className="w-full px-5 py-2.5 text-sm font-semibold text-[#F5F6F8] bg-[#101D32] hover:bg-[#192b49] disabled:opacity-50 rounded-lg"
                 >
-                  Send Recovery Token
+                  Send Recovery Email
                 </button>
               </form>
 
-              {resetPreviewToken && (
+              {showResetCompleteForm ? (
                 <form onSubmit={handleCompleteReset} className="space-y-3 pt-2">
-                  <div className="bg-white px-4 py-2.5 rounded-lg text-xs text-slate-600">
-                    Recovery token (preview):{' '}
-                    <span className="font-mono-tabular font-semibold text-[#101D32]">
-                      {resetPreviewToken}
-                    </span>
-                  </div>
                   <input
                     type="text"
                     required
                     value={resetTokenInput}
                     onChange={(e) => setResetTokenInput(e.target.value)}
-                    placeholder="Paste recovery token"
+                    placeholder="Paste recovery token from your email"
                     className="w-full bg-white px-4 py-2.5 rounded-lg text-xs font-mono-tabular text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
                   />
                   <input
@@ -892,11 +981,19 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="w-full px-5 py-2.5 text-sm font-semibold text-white bg-[#4776A8] hover:bg-[#3a6593] rounded-lg"
+                    className="w-full px-5 py-2.5 text-sm font-semibold text-white bg-[#4776A8] hover:bg-[#3a6593] disabled:opacity-50 rounded-lg"
                   >
                     Reset Password
                   </button>
                 </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowResetCompleteForm(true)}
+                  className="block text-xs font-medium text-slate-600 hover:text-[#101D32]"
+                >
+                  Already have a recovery token?
+                </button>
               )}
 
               <button
@@ -913,120 +1010,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
             </div>
           )}
 
-          {/* FEDERATED SSO / ORCID IDENTITY PROMPT */}
-          {gatewayMode === 'sso_prompt' && (
-            <form onSubmit={handleSsoSubmit} className="space-y-5">
-              <div className="space-y-1.5">
-                <div className="text-xs font-semibold uppercase tracking-[0.12em] text-[#4776A8]">
-                  {ssoProvider === 'institutional_sso'
-                    ? 'Institutional Single Sign-On'
-                    : 'ORCID Academic Identity'}
-                </div>
-                <h2 className="font-serif-editorial text-2xl font-semibold text-[#101D32]">
-                  {ssoProvider === 'orcid'
-                    ? 'Connect with ORCID iD.'
-                    : 'Select your institution.'}
-                </h2>
-              </div>
 
-              {ssoProvider === 'institutional_sso' && (
-                <div className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Authorised institution directory
-                    </label>
-                    <select
-                      value={instDomain}
-                      onChange={(e) => setInstDomain(e.target.value)}
-                      className="w-full bg-white px-3.5 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                    >
-                      {directories.map((dir) => (
-                        <option key={dir.domain} value={dir.domain}>
-                          {dir.name} ({dir.domain}) — {dir.protocol}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Institutional email address
-                    </label>
-                    <input
-                      type="email"
-                      value={ssoEmail}
-                      onChange={(e) => setSsoEmail(e.target.value)}
-                      placeholder={`researcher@${instDomain}`}
-                      className="w-full bg-white px-3.5 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                    />
-                  </div>
-                </div>
-              )}
-
-              {ssoProvider === 'orcid' && (
-                <div className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      ORCID iD (16-digit scholar identifier)
-                    </label>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        required
-                        value={ssoOrcid}
-                        onChange={(e) => setSsoOrcid(e.target.value)}
-                        placeholder="0000-0002-1825-0097"
-                        className="flex-1 bg-white px-3.5 py-2.5 rounded-lg text-sm font-mono-tabular text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                      />
-                      <button
-                        type="button"
-                        disabled={orcidVerifying || !ssoOrcid.trim()}
-                        onClick={() =>
-                          handleVerifyOrcid(ssoOrcid, (cleaned, name) => {
-                            setSsoOrcid(cleaned);
-                            setSsoOrcidVerifiedName(name);
-                            setSsoName(name);
-                          })
-                        }
-                        className="px-3.5 py-2 text-xs font-semibold text-[#101D32] bg-white hover:bg-slate-100 rounded-lg whitespace-nowrap"
-                      >
-                        {orcidVerifying ? 'Checking...' : 'Verify Registry'}
-                      </button>
-                    </div>
-                  </div>
-                  {ssoOrcidVerifiedName && (
-                    <div className="flex items-center gap-2 text-xs text-emerald-700 font-medium">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      Verified ORCID Scholar: {ssoOrcidVerifiedName}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <div className="flex items-center gap-3 pt-1">
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-[#F5F6F8] bg-[#101D32] hover:bg-[#192b49] disabled:opacity-50 rounded-lg transition-colors"
-                >
-                  {submitting ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    'Continue to Workspace'
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigateGatewayMode('login');
-                    setErrorMsg(null);
-                  }}
-                  className="px-4 py-3 text-xs font-medium text-slate-600 hover:text-[#101D32]"
-                >
-                  Back
-                </button>
-              </div>
-            </form>
-          )}
 
           {/* SIGN-UP VIEW */}
           {gatewayMode === 'signup' && !allowSelfRegistration && (
@@ -1406,15 +1390,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                         />
                         <span>Remember me</span>
                       </label>
-                      {accessTier === 'institutional' && (
-                        <button
-                          type="button"
-                          onClick={() => openSsoPrompt('institutional_sso')}
-                          className="text-[#4776A8] font-medium hover:underline"
-                        >
-                          SAML 2.0 / OIDC Ready
-                        </button>
-                      )}
                     </div>
 
                     <button
@@ -1438,22 +1413,27 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
 
                   {accessTier === 'individual' && (
                     <>
-                      <div className="flex items-center gap-3">
-                        <div className="h-px flex-1 bg-slate-300/70" />
-                        <span className="text-[11px] font-medium tracking-[0.14em] uppercase text-slate-400">
-                          OR CONTINUE WITH
-                        </span>
-                        <div className="h-px flex-1 bg-slate-300/70" />
-                      </div>
+                      {orcidOauthConfigured && (
+                        <>
+                          <div className="flex items-center gap-3">
+                            <div className="h-px flex-1 bg-slate-300/70" />
+                            <span className="text-[11px] font-medium tracking-[0.14em] uppercase text-slate-400">
+                              OR CONTINUE WITH
+                            </span>
+                            <div className="h-px flex-1 bg-slate-300/70" />
+                          </div>
 
-                      <button
-                        type="button"
-                        onClick={() => openSsoPrompt('orcid')}
-                        className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs bg-white hover:bg-slate-100 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
-                      >
-                        <UserCheck className="w-3.5 h-3.5 text-[#D5B46B]" />
-                        ORCID iD
-                      </button>
+                          <button
+                            type="button"
+                            disabled={submitting}
+                            onClick={handleOrcidOAuthLogin}
+                            className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs bg-white hover:bg-slate-100 disabled:opacity-50 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
+                          >
+                            <UserCheck className="w-3.5 h-3.5 text-[#D5B46B]" />
+                            Continue with ORCID iD
+                          </button>
+                        </>
+                      )}
 
                       {allowSelfRegistration ? (
                         <div className="text-center text-xs text-slate-600 pt-1">
@@ -1478,24 +1458,29 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                   )}
 
                   {accessTier === 'institutional' && (
-                    <>
-                      <div className="flex items-center gap-3">
-                        <div className="h-px flex-1 bg-slate-300/70" />
-                        <span className="text-[11px] font-medium tracking-[0.14em] uppercase text-slate-400">
-                          FEDERATED SSO DIRECTORY
-                        </span>
-                        <div className="h-px flex-1 bg-slate-300/70" />
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => openSsoPrompt('institutional_sso')}
-                        className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs bg-white hover:bg-slate-100 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
-                      >
-                        <Building2 className="w-3.5 h-3.5 text-[#4776A8]" />
-                        Institutional SSO (SAML 2.0 / OIDC)
-                      </button>
-                    </>
+                    <div className="space-y-2 text-center text-xs text-slate-600 pt-1">
+                      <p className="text-[11px] text-slate-500 leading-relaxed">
+                        Sign in with your accredited institutional email and password.
+                        External SAML 2.0 / OIDC identity federation is enabled per
+                        partner once connected by an administrator.
+                      </p>
+                      {allowSelfRegistration && (
+                        <div>
+                          First time here?{' '}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRegEmail('');
+                              navigateGatewayMode('signup');
+                              setErrorMsg(null);
+                            }}
+                            className="font-semibold text-[#4776A8] hover:underline"
+                          >
+                            Register with your institutional email
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
               )}

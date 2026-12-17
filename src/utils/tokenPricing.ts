@@ -4,6 +4,7 @@ export const WELCOME_FREE_TOKENS = 100_000;
 export const TOKENS_PER_PURCHASE_PACK = 1_000_000;
 export const USD_CENTS_PER_MILLION_TOKENS = 300;
 export const USD_PER_MILLION_TOKENS = 3;
+export const MAX_MILLIONS_PER_CHECKOUT = 333_333; // $999,999 USD max per single Stripe checkout; unlimited checkouts allowed
 export const MIN_RESEARCH_TOKENS = 10;
 export const MAX_RESEARCH_TOKENS = 100;
 

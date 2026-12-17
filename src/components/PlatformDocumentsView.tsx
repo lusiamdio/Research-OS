@@ -63,7 +63,7 @@ function buildDocumentMarkdown(doc: PlatformDocument): string {
 
   lines.push(
     '---',
-    'Contact: Information Officer & Platform Governance — rescuebotai@gmail.com'
+    'Contact: Information Officer & Platform Governance — informationofficer@silacia.co.za (https://silacia.co.za)'
   );
   return lines.join('\n');
 }
@@ -460,7 +460,7 @@ export const PlatformDocumentsView: React.FC<PlatformDocumentsViewProps> = ({
                       Governance Contact
                     </dt>
                     <dd className="font-mono-tabular mt-0.5 text-stone-800 dark:text-slate-200">
-                      rescuebotai@gmail.com
+                      informationofficer@silacia.co.za
                     </dd>
                   </div>
                   <div>
@@ -568,12 +568,21 @@ export const PlatformDocumentsView: React.FC<PlatformDocumentsViewProps> = ({
       <footer className="border-t border-stone-200 dark:border-slate-800/90 mt-14 py-8">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-8 flex flex-wrap items-center justify-between gap-4 text-xs text-stone-500 dark:text-slate-400">
           <span>
-            SILACIA Legal &amp; Governance Repository · Inquiries:{' '}
+            SILACIA Legal &amp; Governance Repository (
             <a
-              href="mailto:rescuebotai@gmail.com"
+              href="https://silacia.co.za"
+              target="_blank"
+              rel="noopener noreferrer"
               className="underline hover:text-[#101D32] dark:hover:text-white"
             >
-              rescuebotai@gmail.com
+              silacia.co.za
+            </a>
+            ) · Inquiries:{' '}
+            <a
+              href="mailto:informationofficer@silacia.co.za"
+              className="underline hover:text-[#101D32] dark:hover:text-white"
+            >
+              informationofficer@silacia.co.za
             </a>
           </span>
           <a

@@ -49,7 +49,10 @@ import { DataLabView } from './components/DataLabView';
 import { ResearchStudioView } from './components/ResearchStudioView';
 import { KnowledgeLibraryView } from './components/KnowledgeLibraryView';
 import { ArchitectureView } from './components/ArchitectureView';
-import { TokenWalletModal } from './components/TokenWalletModal';
+import {
+  TokenWalletModal,
+  type CheckoutReturnState,
+} from './components/TokenWalletModal';
 
 const STORAGE_KEYS = {
   theme: 'meridian_theme_v1',
@@ -86,6 +89,23 @@ export default function App() {
     initialPathname,
     window.location.search
   );
+  const initialCheckoutReturn: CheckoutReturnState | null = (() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const status = params.get('checkout');
+      const sid = (params.get('session_id') || '').trim();
+      if (status === 'success' && /^cs_[A-Za-z0-9_]{10,128}$/.test(sid)) {
+        return { status: 'success', sessionId: sid };
+      }
+      if (status === 'cancelled') {
+        return { status: 'cancelled' };
+      }
+    } catch {
+      // ignore URL parsing error
+    }
+    return null;
+  })();
+
   const hadSpecificInitialPath =
     initialPathname !== '/' &&
     initialPathname !== '' &&
@@ -99,7 +119,7 @@ export default function App() {
   const [currentPathname, setCurrentPathname] =
     useState<string>(initialPathname);
   const [skipIntroOnReturn, setSkipIntroOnReturn] = useState<boolean>(
-    hadSpecificInitialPath
+    hadSpecificInitialPath || Boolean(initialCheckoutReturn)
   );
   const [view, setView] = useState<WorkspaceView>(initialRoute.view);
   const [routeDossierId, setRouteDossierId] = useState<string | undefined>(
@@ -158,12 +178,57 @@ export default function App() {
   const [orcidDraft, setOrcidDraft] = useState('');
   const [orcidLinking, setOrcidLinking] = useState(false);
   const [orcidLinkError, setOrcidLinkError] = useState<string | null>(null);
+  const [mfaToggleError, setMfaToggleError] = useState<string | null>(null);
   const [restorationNotice, setRestorationNotice] = useState<string | null>(
     null
   );
   const [isRunning, setIsRunning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
+  const [checkoutReturn, setCheckoutReturn] =
+    useState<CheckoutReturnState | null>(() => initialCheckoutReturn);
+
+  const handleBalanceUpdated = useCallback((nextBalance: number) => {
+    setCurrentUser((prev) =>
+      prev && prev.tokenBalance !== nextBalance
+        ? { ...prev, tokenBalance: nextBalance }
+        : prev
+    );
+  }, []);
+
+  const handleClearCheckoutReturn = useCallback(() => {
+    setCheckoutReturn(null);
+  }, []);
+
+  useEffect(() => {
+    if (
+      !checkoutReturn ||
+      !sessionToken ||
+      !currentUser ||
+      !currentUser.onboardingCompleted
+    ) {
+      return;
+    }
+    if (currentUser.accessTier !== 'administrator') {
+      setTokenModalOpen(true);
+    } else {
+      setCheckoutReturn(null);
+    }
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('checkout') || url.searchParams.has('session_id')) {
+        url.searchParams.delete('checkout');
+        url.searchParams.delete('session_id');
+        window.history.replaceState(
+          window.history.state,
+          '',
+          url.pathname + url.search
+        );
+      }
+    } catch {
+      // ignore history error
+    }
+  }, [checkoutReturn, sessionToken, currentUser]);
 
   const dossiersRef = useRef<ResearchDossier[]>(dossiers);
   dossiersRef.current = dossiers;
@@ -770,6 +835,7 @@ export default function App() {
     ) {
       return;
     }
+    setMfaToggleError(null);
     try {
       const res = await fetch('/api/auth/profile', {
         method: 'PATCH',
@@ -784,9 +850,11 @@ export default function App() {
       if (res.ok && data.user) {
         setCurrentUser(data.user);
         if (data.policy) setPlatformPolicy(data.policy);
+      } else if (data.error) {
+        setMfaToggleError(data.error);
       }
     } catch {
-      // ignore
+      setMfaToggleError('Unable to update MFA setting right now.');
     }
   };
 
@@ -1207,6 +1275,11 @@ export default function App() {
                 Sign out
               </button>
             </div>
+            {mfaToggleError && (
+              <p role="alert" className="text-[10px] leading-snug text-red-600 dark:text-red-400">
+                {mfaToggleError}
+              </p>
+            )}
             <div className="pt-1 border-t border-slate-200/70 dark:border-slate-800/70">
               <a
                 href="/documents"
@@ -1377,12 +1450,13 @@ export default function App() {
           isOpen={tokenModalOpen}
           sessionToken={sessionToken}
           currentUser={currentUser}
-          onClose={() => setTokenModalOpen(false)}
-          onBalanceUpdated={(nextBalance) =>
-            setCurrentUser((prev) =>
-              prev ? { ...prev, tokenBalance: nextBalance } : prev
-            )
-          }
+          checkoutReturn={checkoutReturn}
+          onClearCheckoutReturn={handleClearCheckoutReturn}
+          onClose={() => {
+            setTokenModalOpen(false);
+            setCheckoutReturn(null);
+          }}
+          onBalanceUpdated={handleBalanceUpdated}
         />
       )}
     </div>

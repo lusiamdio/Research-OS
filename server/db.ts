@@ -34,6 +34,26 @@ export interface AuthChallengeRecord {
   userIdOrEmail: string;
   secretCode: string;
   expiresAt: number;
+  attempts?: number;
+}
+
+export type StripeCheckoutOrderStatus =
+  | 'pending'
+  | 'fulfilled'
+  | 'expired'
+  | 'failed';
+
+export interface StripeCheckoutOrderRecord {
+  stripeSessionId: string;
+  userId: string;
+  millions: number;
+  tokensAmount: number;
+  amountUsdCents: number;
+  currency: string;
+  status: StripeCheckoutOrderStatus;
+  paymentIntentId: string | null;
+  createdAt: string;
+  fulfilledAt: string | null;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -83,6 +103,22 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_token_tx_user ON token_transactions(user_id, created_at DESC);
 
+  CREATE TABLE IF NOT EXISTS stripe_checkout_orders (
+    stripe_session_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    millions INTEGER NOT NULL,
+    tokens_amount INTEGER NOT NULL,
+    amount_usd_cents INTEGER NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'usd',
+    status TEXT NOT NULL DEFAULT 'pending',
+    payment_intent_id TEXT,
+    created_at TEXT NOT NULL,
+    fulfilled_at TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_stripe_orders_user ON stripe_checkout_orders(user_id, created_at DESC);
+
   CREATE TABLE IF NOT EXISTS revoked_tokens (
     jti TEXT PRIMARY KEY,
     revoked_at INTEGER NOT NULL
@@ -93,7 +129,8 @@ db.exec(`
     kind TEXT NOT NULL,
     user_ref TEXT NOT NULL,
     secret_code TEXT NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE TABLE IF NOT EXISTS admin_policy (
@@ -230,6 +267,16 @@ if (!userColNames.has('welcome_bonus_granted')) {
   );
 }
 
+const challengeCols = db
+  .prepare('PRAGMA table_info(auth_challenges)')
+  .all() as Array<{ name: string }>;
+const challengeColNames = new Set(challengeCols.map((c) => c.name));
+if (!challengeColNames.has('attempts')) {
+  db.exec(
+    'ALTER TABLE auth_challenges ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0'
+  );
+}
+
 // Grant first-time 100k welcome tokens once to existing non-admin users who haven't received it yet
 const ungrantedNonAdmins = db
   .prepare(
@@ -335,6 +382,16 @@ export function getUserByEmail(email: string): StoredUserRecord | null {
   return row ? mapRowToStoredUser(row) : null;
 }
 
+export function getUserByVerifiedOrcid(orcidId: string): StoredUserRecord | null {
+  const cleaned = orcidId.trim().toUpperCase();
+  const row = db
+    .prepare(
+      `SELECT * FROM users WHERE UPPER(orcid_id) = ? AND sso_provider = 'orcid' LIMIT 1`
+    )
+    .get(cleaned) as UserRow | undefined;
+  return row ? mapRowToStoredUser(row) : null;
+}
+
 export function listAllUserProfiles(): UserProfile[] {
   const rows = db
     .prepare('SELECT * FROM users ORDER BY created_at DESC')
@@ -430,14 +487,15 @@ export function saveAuthChallenge(challenge: AuthChallengeRecord): void {
     'DELETE FROM auth_challenges WHERE expires_at < ?'
   ).run(Date.now());
   db.prepare(
-    `INSERT OR REPLACE INTO auth_challenges (id, kind, user_ref, secret_code, expires_at)
-     VALUES (?, ?, ?, ?, ?)`
+    `INSERT OR REPLACE INTO auth_challenges (id, kind, user_ref, secret_code, expires_at, attempts)
+     VALUES (?, ?, ?, ?, ?, ?)`
   ).run(
     challenge.id,
     challenge.kind,
     challenge.userIdOrEmail,
     challenge.secretCode,
-    challenge.expiresAt
+    challenge.expiresAt,
+    Number(challenge.attempts ?? 0)
   );
 }
 
@@ -447,7 +505,7 @@ export function getAuthChallenge(
 ): AuthChallengeRecord | null {
   const row = db
     .prepare(
-      'SELECT id, kind, user_ref, secret_code, expires_at FROM auth_challenges WHERE id = ? AND kind = ?'
+      'SELECT id, kind, user_ref, secret_code, expires_at, attempts FROM auth_challenges WHERE id = ? AND kind = ?'
     )
     .get(id, kind) as
     | {
@@ -456,6 +514,7 @@ export function getAuthChallenge(
         user_ref: string;
         secret_code: string;
         expires_at: number;
+        attempts: number;
       }
     | undefined;
   if (!row) return null;
@@ -465,7 +524,18 @@ export function getAuthChallenge(
     userIdOrEmail: row.user_ref,
     secretCode: row.secret_code,
     expiresAt: row.expires_at,
+    attempts: Number(row.attempts ?? 0),
   };
+}
+
+export function incrementAuthChallengeAttempts(id: string): number {
+  db.prepare(
+    'UPDATE auth_challenges SET attempts = attempts + 1 WHERE id = ?'
+  ).run(id);
+  const row = db
+    .prepare('SELECT attempts FROM auth_challenges WHERE id = ?')
+    .get(id) as { attempts: number } | undefined;
+  return Number(row?.attempts ?? 0);
 }
 
 export function deleteAuthChallenge(id: string): void {
@@ -794,4 +864,127 @@ export function listTokenTransactionsForUser(
     createdAt: r.created_at,
   }));
 }
+
+export function getTokenTransactionById(id: string): TokenTransaction | null {
+  const r = db
+    .prepare(
+      `SELECT id, user_id, kind, tokens_delta, balance_after,
+              amount_usd_cents, reference_id, description, created_at
+       FROM token_transactions
+       WHERE id = ?`
+    )
+    .get(id) as
+    | {
+        id: string;
+        user_id: string;
+        kind: TokenTransaction['kind'];
+        tokens_delta: number;
+        balance_after: number;
+        amount_usd_cents: number | null;
+        reference_id: string | null;
+        description: string;
+        created_at: string;
+      }
+    | undefined;
+  if (!r) return null;
+  return {
+    id: r.id,
+    userId: r.user_id,
+    kind: r.kind,
+    tokensDelta: Number(r.tokens_delta),
+    balanceAfter: Number(r.balance_after),
+    amountUsdCents: r.amount_usd_cents ?? null,
+    referenceId: r.reference_id ?? null,
+    description: r.description,
+    createdAt: r.created_at,
+  };
+}
+
+export function insertStripeCheckoutOrder(
+  order: StripeCheckoutOrderRecord
+): void {
+  db.prepare(
+    `INSERT INTO stripe_checkout_orders (
+      stripe_session_id, user_id, millions, tokens_amount, amount_usd_cents,
+      currency, status, payment_intent_id, created_at, fulfilled_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    order.stripeSessionId,
+    order.userId,
+    order.millions,
+    order.tokensAmount,
+    order.amountUsdCents,
+    order.currency,
+    order.status,
+    order.paymentIntentId ?? null,
+    order.createdAt,
+    order.fulfilledAt ?? null
+  );
+}
+
+export function getStripeCheckoutOrder(
+  stripeSessionId: string
+): StripeCheckoutOrderRecord | null {
+  const r = db
+    .prepare(
+      `SELECT stripe_session_id, user_id, millions, tokens_amount, amount_usd_cents,
+              currency, status, payment_intent_id, created_at, fulfilled_at
+       FROM stripe_checkout_orders
+       WHERE stripe_session_id = ?`
+    )
+    .get(stripeSessionId) as
+    | {
+        stripe_session_id: string;
+        user_id: string;
+        millions: number;
+        tokens_amount: number;
+        amount_usd_cents: number;
+        currency: string;
+        status: StripeCheckoutOrderStatus;
+        payment_intent_id: string | null;
+        created_at: string;
+        fulfilled_at: string | null;
+      }
+    | undefined;
+  if (!r) return null;
+  return {
+    stripeSessionId: r.stripe_session_id,
+    userId: r.user_id,
+    millions: Number(r.millions),
+    tokensAmount: Number(r.tokens_amount),
+    amountUsdCents: Number(r.amount_usd_cents),
+    currency: r.currency,
+    status: r.status,
+    paymentIntentId: r.payment_intent_id ?? null,
+    createdAt: r.created_at,
+    fulfilledAt: r.fulfilled_at ?? null,
+  };
+}
+
+export function markStripeCheckoutOrderFulfilled(params: {
+  stripeSessionId: string;
+  paymentIntentId: string | null;
+  fulfilledAt: string;
+}): boolean {
+  const res = db
+    .prepare(
+      `UPDATE stripe_checkout_orders
+       SET status = 'fulfilled', payment_intent_id = ?, fulfilled_at = ?
+       WHERE stripe_session_id = ? AND status = 'pending'`
+    )
+    .run(params.paymentIntentId ?? null, params.fulfilledAt, params.stripeSessionId);
+  return Number(res.changes) === 1;
+}
+
+export function markStripeCheckoutOrderStatusIfPending(
+  stripeSessionId: string,
+  status: 'expired' | 'failed'
+): void {
+  db.prepare(
+    `UPDATE stripe_checkout_orders
+     SET status = ?
+     WHERE stripe_session_id = ? AND status = 'pending'`
+  ).run(status, stripeSessionId);
+}
+
 

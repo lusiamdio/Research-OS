@@ -7,12 +7,19 @@ import type {
 } from '../src/types/research.ts';
 import {
   db,
+  getStripeCheckoutOrder,
+  getTokenTransactionById,
   getUserById,
+  insertStripeCheckoutOrder,
   insertTokenTransactionRow,
   listTokenTransactionsForUser,
+  markStripeCheckoutOrderFulfilled,
+  markStripeCheckoutOrderStatusIfPending,
+  type StripeCheckoutOrderRecord,
 } from './db.ts';
 
 import {
+  MAX_MILLIONS_PER_CHECKOUT,
   MAX_RESEARCH_TOKENS,
   MIN_RESEARCH_TOKENS,
   TOKENS_PER_PURCHASE_PACK,
@@ -23,6 +30,7 @@ import {
 } from '../src/utils/tokenPricing.ts';
 
 export {
+  MAX_MILLIONS_PER_CHECKOUT,
   MAX_RESEARCH_TOKENS,
   MIN_RESEARCH_TOKENS,
   TOKENS_PER_PURCHASE_PACK,
@@ -54,7 +62,12 @@ export function chargeCompletedResearchTokens(params: {
   africaFirst: boolean;
   multilingual?: boolean;
   dossier: ResearchDossier;
-}): { exempt: boolean; tokenCost: number; levelLabel: string; tokenBalance: number } {
+}): {
+  exempt: boolean;
+  tokenCost: number;
+  levelLabel: string;
+  tokenBalance: number;
+} {
   const { cost, levelLabel } = calculateCompletedResearchTokenCost({
     methodology: params.methodology,
     africaFirst: params.africaFirst,
@@ -113,85 +126,205 @@ export function chargeCompletedResearchTokens(params: {
   }
 }
 
-export function purchaseUserTokens(params: {
-  userId: string;
-  accessTier: AuthAccessTier;
-  millions: number;
-}):
-  | {
-      tokenBalance: number;
-      transaction: TokenTransaction;
-    }
+export function validateCheckoutMillions(
+  rawMillions: unknown
+):
+  | { millions: number; tokensAdded: number; amountUsdCents: number }
   | { error: string; status: number } {
-  if (params.accessTier === 'administrator') {
-    return {
-      error: 'Administrator governance accounts have unlimited access and do not purchase tokens.',
-      status: 400,
-    };
-  }
-
-  const millions = Number(params.millions);
-  if (
-    !Number.isFinite(millions) ||
-    millions < 1 ||
-    !Number.isInteger(millions) ||
-    millions > 1_000_000_000
-  ) {
+  const isAllowedInput =
+    typeof rawMillions === 'number' ||
+    (typeof rawMillions === 'string' && rawMillions.trim().length > 0);
+  const millions = isAllowedInput ? Number(rawMillions) : NaN;
+  if (!Number.isFinite(millions) || millions < 1 || !Number.isInteger(millions)) {
     return {
       error:
         'Enter a whole-number pack of at least 1 million tokens ($3.00 per 1,000,000 tokens).',
       status: 400,
     };
   }
+  if (millions > MAX_MILLIONS_PER_CHECKOUT) {
+    return {
+      error: `Stripe supports up to ${MAX_MILLIONS_PER_CHECKOUT.toLocaleString()}M tokens ($${(
+        (MAX_MILLIONS_PER_CHECKOUT * USD_CENTS_PER_MILLION_TOKENS) /
+        100
+      ).toLocaleString()} USD) per checkout. You may complete multiple checkouts for larger totals.`,
+      status: 400,
+    };
+  }
 
   const tokensAdded = millions * TOKENS_PER_PURCHASE_PACK;
   const amountUsdCents = millions * USD_CENTS_PER_MILLION_TOKENS;
+  if (!Number.isSafeInteger(tokensAdded) || !Number.isSafeInteger(amountUsdCents)) {
+    return {
+      error: 'Requested token quantity exceeds wallet limit.',
+      status: 400,
+    };
+  }
+
+  return { millions, tokensAdded, amountUsdCents };
+}
+
+export function recordPendingStripeCheckoutOrder(params: {
+  stripeSessionId: string;
+  userId: string;
+  millions: number;
+  tokensAdded: number;
+  amountUsdCents: number;
+}): StripeCheckoutOrderRecord {
+  const order: StripeCheckoutOrderRecord = {
+    stripeSessionId: params.stripeSessionId,
+    userId: params.userId,
+    millions: params.millions,
+    tokensAmount: params.tokensAdded,
+    amountUsdCents: params.amountUsdCents,
+    currency: 'usd',
+    status: 'pending',
+    paymentIntentId: null,
+    createdAt: new Date().toISOString(),
+    fulfilledAt: null,
+  };
+  insertStripeCheckoutOrder(order);
+  return order;
+}
+
+export function stripeTransactionIdForSession(stripeSessionId: string): string {
+  return `tok_stripe_${stripeSessionId}`;
+}
+
+export function fulfillVerifiedStripePayment(params: {
+  stripeSessionId: string;
+  userId: string;
+  paymentIntentId: string | null;
+  amountTotalCents: number;
+  currency: string;
+  paymentStatus: string;
+}):
+  | {
+      alreadyFulfilled: boolean;
+      tokenBalance: number;
+      transaction: TokenTransaction | null;
+    }
+  | { error: string; status: number } {
   const now = new Date().toISOString();
-  const referenceId = `SIL-TOPUP-${crypto
-    .randomBytes(4)
-    .toString('hex')
-    .toUpperCase()}`;
+  const txId = stripeTransactionIdForSession(params.stripeSessionId);
 
   db.exec('BEGIN IMMEDIATE');
+  let committed = false;
   try {
-    const row = db
+    const order = getStripeCheckoutOrder(params.stripeSessionId);
+    if (!order) {
+      db.exec('ROLLBACK');
+      return { error: 'Checkout session not found.', status: 404 };
+    }
+
+    if (order.userId !== params.userId) {
+      db.exec('ROLLBACK');
+      return { error: 'Checkout session does not match account.', status: 403 };
+    }
+
+    const userRow = db
       .prepare('SELECT token_balance FROM users WHERE id = ?')
-      .get(params.userId) as { token_balance: number } | undefined;
-    if (!row) {
+      .get(order.userId) as { token_balance: number } | undefined;
+    if (!userRow) {
       db.exec('ROLLBACK');
       return { error: 'Account not found.', status: 404 };
     }
 
-    const nextBalance = Number(row.token_balance ?? 0) + tokensAdded;
+    const currentBalance = Number(userRow.token_balance ?? 0);
+
+    if (order.status === 'fulfilled') {
+      const existingTx = getTokenTransactionById(txId);
+      db.exec('COMMIT');
+      committed = true;
+      return {
+        alreadyFulfilled: true,
+        tokenBalance: currentBalance,
+        transaction: existingTx,
+      };
+    }
+
+    if (params.paymentStatus !== 'paid') {
+      db.exec('ROLLBACK');
+      return { error: 'Payment has not completed yet.', status: 409 };
+    }
+
+    if (
+      params.currency.toLowerCase() !== order.currency.toLowerCase() ||
+      params.amountTotalCents !== order.amountUsdCents
+    ) {
+      db.exec('ROLLBACK');
+      return {
+        error: 'Verified Stripe payment amount or currency did not match order.',
+        status: 400,
+      };
+    }
+
+    if (order.status !== 'pending') {
+      db.exec('ROLLBACK');
+      return { error: `Checkout order is already ${order.status}.`, status: 409 };
+    }
+
+    const nextBalance = currentBalance + order.tokensAmount;
     if (!Number.isSafeInteger(nextBalance)) {
       db.exec('ROLLBACK');
-      return { error: 'Requested token quantity exceeds wallet limit.', status: 400 };
+      return {
+        error: 'Crediting tokens would exceed wallet limit.',
+        status: 400,
+      };
     }
 
     db.prepare('UPDATE users SET token_balance = ? WHERE id = ?').run(
       nextBalance,
-      params.userId
+      order.userId
     );
 
     const tx: TokenTransaction = {
-      id: `tok_buy_${crypto.randomBytes(6).toString('hex')}`,
-      userId: params.userId,
+      id: txId,
+      userId: order.userId,
       kind: 'purchase',
-      tokensDelta: tokensAdded,
+      tokensDelta: order.tokensAmount,
       balanceAfter: nextBalance,
-      amountUsdCents,
-      referenceId,
-      description: `Purchased ${millions.toLocaleString()}M tokens at $3.00 / 1M ($${(
-        amountUsdCents / 100
+      amountUsdCents: order.amountUsdCents,
+      referenceId: params.paymentIntentId || order.stripeSessionId,
+      description: `Purchased ${order.millions.toLocaleString()}M tokens via Stripe ($${(
+        order.amountUsdCents / 100
       ).toFixed(2)} USD)`,
       createdAt: now,
     };
     insertTokenTransactionRow(tx);
 
+    const transitioned = markStripeCheckoutOrderFulfilled({
+      stripeSessionId: order.stripeSessionId,
+      paymentIntentId: params.paymentIntentId,
+      fulfilledAt: now,
+    });
+    if (!transitioned) {
+      db.exec('ROLLBACK');
+      return { error: 'Checkout order could not be finalized.', status: 409 };
+    }
+
     db.exec('COMMIT');
-    return { tokenBalance: nextBalance, transaction: tx };
+    committed = true;
+    return {
+      alreadyFulfilled: false,
+      tokenBalance: nextBalance,
+      transaction: tx,
+    };
   } catch (err) {
-    db.exec('ROLLBACK');
+    if (!committed) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+    }
     throw err;
   }
+}
+
+export function expireOrFailStripeOrder(
+  stripeSessionId: string,
+  status: 'expired' | 'failed'
+): void {
+  markStripeCheckoutOrderStatusIfPending(stripeSessionId, status);
 }
