@@ -144,12 +144,9 @@ export const ArchitectureView: React.FC<ArchitectureViewProps> = ({
 }) => {
   const [tab, setTab] = useState<'layers' | 'roadmap' | 'governance'>('layers');
   const [health, setHealth] = useState<{
+    ok?: boolean;
     status: string;
-    geminiConfigured: boolean;
-    deepseekConfigured?: boolean;
-    deepseekActive?: boolean;
-    aiPrimaryProvider?: 'deepseek' | 'gemini' | 'none';
-    timestamp: string;
+    timestamp?: string;
   } | null>(null);
 
   useEffect(() => {
@@ -217,12 +214,10 @@ export const ArchitectureView: React.FC<ArchitectureViewProps> = ({
           <div className="text-slate-400">Research Engine Runtime</div>
           <div className="text-sm font-semibold text-emerald-700 dark:text-emerald-400 mt-1">
             {health?.status === 'operational'
-              ? health.deepseekActive
-                ? 'Operational · DeepSeek + Gemini'
-                : health.geminiConfigured
-                  ? 'Operational · AI Connected'
-                  : 'Operational · Key Pending'
-              : 'Connecting...'}
+              ? 'Operational'
+              : health?.status === 'degraded'
+                ? 'Degraded'
+                : 'Connecting...'}
           </div>
         </div>
       </section>

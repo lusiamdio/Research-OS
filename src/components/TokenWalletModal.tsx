@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Loader2,
   Lock,
+  MailCheck,
   RefreshCw,
   X,
 } from 'lucide-react';
@@ -38,6 +39,7 @@ interface TokenWalletModalProps {
   onClearCheckoutReturn?: () => void;
   onClose: () => void;
   onBalanceUpdated: (nextBalance: number) => void;
+  onUserUpdated?: (user: UserProfile) => void;
 }
 
 const PRESET_PACK_MILLIONS = [1, 5, 10, 50];
@@ -76,8 +78,12 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
   onClearCheckoutReturn,
   onClose,
   onBalanceUpdated,
+  onUserUpdated,
 }) => {
   const [balance, setBalance] = useState<number>(currentUser.tokenBalance || 0);
+  const [welcomeBonusGranted, setWelcomeBonusGranted] = useState<boolean>(
+    Boolean(currentUser.welcomeBonusGranted)
+  );
   const [transactions, setTransactions] = useState<TokenTransaction[]>([]);
   const [loadingWallet, setLoadingWallet] = useState(false);
   const [stripeConfigured, setStripeConfigured] = useState<boolean | null>(null);
@@ -85,6 +91,10 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
   const [millionsInput, setMillionsInput] = useState<string>('1');
   const [creatingSession, setCreatingSession] = useState(false);
   const [verifyingSession, setVerifyingSession] = useState(false);
+  const [sendingVerifyCode, setSendingVerifyCode] = useState(false);
+  const [verifyingEmailCode, setVerifyingEmailCode] = useState(false);
+  const [verifyCodeInput, setVerifyCodeInput] = useState('');
+  const [verifyChallengeId, setVerifyChallengeId] = useState('');
   const [pendingCheckout, setPendingCheckout] =
     useState<PendingCheckoutSession | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -93,6 +103,8 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
 
   const onBalanceUpdatedRef = useRef(onBalanceUpdated);
   onBalanceUpdatedRef.current = onBalanceUpdated;
+  const onUserUpdatedRef = useRef(onUserUpdated);
+  onUserUpdatedRef.current = onUserUpdated;
   const onClearCheckoutReturnRef = useRef(onClearCheckoutReturn);
   onClearCheckoutReturnRef.current = onClearCheckoutReturn;
   const openedExternalCheckoutRef = useRef(false);
@@ -106,6 +118,7 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
       const json = (await res.json()) as {
         error?: string;
         tokenBalance?: number;
+        welcomeBonusGranted?: boolean;
         transactions?: TokenTransaction[];
         stripe?: {
           configured?: boolean;
@@ -117,6 +130,9 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
       }
       const nextBal = Number(json.tokenBalance ?? 0);
       setBalance(nextBal);
+      if (typeof json.welcomeBonusGranted === 'boolean') {
+        setWelcomeBonusGranted(json.welcomeBonusGranted);
+      }
       setTransactions(Array.isArray(json.transactions) ? json.transactions : []);
       setStripeConfigured(Boolean(json.stripe?.configured));
       setStripeMode(json.stripe?.mode ?? null);
@@ -274,6 +290,103 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
     : 0;
   const totalUsd = validQuantity ? parsedMillions * USD_PER_MILLION_TOKENS : 0;
 
+  const canConfirmEmailForBonus =
+    currentUser.accessTier !== 'administrator' &&
+    !welcomeBonusGranted &&
+    Boolean(currentUser.email) &&
+    !currentUser.email.endsWith('.local') &&
+    !currentUser.email.endsWith('.localhost') &&
+    !currentUser.email.endsWith('.invalid');
+
+  const handleSendVerificationCode = async () => {
+    if (sendingVerifyCode || verifyingEmailCode) return;
+    setSendingVerifyCode(true);
+    setError(null);
+    setInfoNotice(null);
+    try {
+      const res = await apiFetch('/api/auth/email/send-verification', {
+        method: 'POST',
+      });
+      const json = (await res.json()) as {
+        error?: string;
+        sent?: boolean;
+        alreadyVerified?: boolean;
+        message?: string;
+        challengeId?: string;
+        email?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || 'Unable to send confirmation code.');
+      }
+      if (json.alreadyVerified) {
+        setWelcomeBonusGranted(true);
+        setInfoNotice(json.message || 'Your email is already confirmed.');
+        await loadWallet();
+        return;
+      }
+      if (json.challengeId) setVerifyChallengeId(json.challengeId);
+      setInfoNotice(
+        `Sent a 6-digit confirmation code to ${json.email || currentUser.email}. It expires in 15 minutes.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to send confirmation code.'
+      );
+    } finally {
+      setSendingVerifyCode(false);
+    }
+  };
+
+  const handleVerifyEmailCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = verifyCodeInput.trim();
+    if (!/^\d{6}$/.test(cleaned) || verifyingEmailCode) return;
+    setVerifyingEmailCode(true);
+    setError(null);
+    setInfoNotice(null);
+    try {
+      const res = await apiFetch('/api/auth/email/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: cleaned,
+          ...(verifyChallengeId ? { challengeId: verifyChallengeId } : {}),
+        }),
+      });
+      const json = (await res.json()) as {
+        error?: string;
+        granted?: boolean;
+        tokenBalance?: number;
+        user?: UserProfile;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || 'Unable to confirm email code.');
+      }
+      setWelcomeBonusGranted(true);
+      setVerifyCodeInput('');
+      setVerifyChallengeId('');
+      if (json.user) {
+        onUserUpdatedRef.current?.(json.user);
+      }
+      if (typeof json.tokenBalance === 'number') {
+        setBalance(json.tokenBalance);
+        onBalanceUpdatedRef.current(json.tokenBalance);
+      }
+      setReceiptNotice(
+        json.granted
+          ? `Email confirmed — ${WELCOME_FREE_TOKENS.toLocaleString()} welcome tokens added to your balance.`
+          : 'Your email is already confirmed and your welcome grant has been credited.'
+      );
+      await loadWallet();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to confirm email code.'
+      );
+    } finally {
+      setVerifyingEmailCode(false);
+    }
+  };
+
   const handleStartCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!validQuantity || creatingSession || verifyingSession) return;
@@ -351,12 +464,13 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
               Token Wallet &amp; Stripe Top-Up
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Every new Individual &amp; Institutional account starts with{' '}
-              {WELCOME_FREE_TOKENS.toLocaleString()} free tokens. Research runs
-              reserve 100 tokens upfront and settle to 10–100 tokens based on
-              server work completed (max 2 concurrent runs). AI-assisted
-              discovery, gap analysis, observatory briefs, and Data Lab analysis
-              cost 10 tokens; PDF text extraction costs 15 tokens.
+              Every new Individual &amp; Institutional account receives{' '}
+              {WELCOME_FREE_TOKENS.toLocaleString()} free tokens after confirming
+              its email address. Research runs reserve 100 tokens upfront and
+              settle to 10–100 tokens based on server work completed (max 2
+              concurrent runs). AI-assisted discovery, gap analysis, observatory
+              briefs, and Data Lab analysis cost 10 tokens; PDF text extraction
+              costs 15 tokens.
             </p>
           </div>
           <button
@@ -389,6 +503,62 @@ export const TokenWalletModal: React.FC<TokenWalletModalProps> = ({
             </div>
           </div>
         </div>
+
+        {canConfirmEmailForBonus && (
+          <div className="space-y-3 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/80 dark:border-blue-900/60 p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <MailCheck className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5 min-w-0">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Confirm your email to unlock{' '}
+                    {WELCOME_FREE_TOKENS.toLocaleString()} free tokens
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Enter the 6-digit code sent to{' '}
+                    <span className="font-medium text-slate-800 dark:text-slate-200 break-all">
+                      {currentUser.email}
+                    </span>{' '}
+                    or request a new one below.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleSendVerificationCode}
+                disabled={sendingVerifyCode || verifyingEmailCode}
+                className="shrink-0 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 hover:bg-blue-50 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                {sendingVerifyCode ? 'Sending...' : 'Send / Resend Code'}
+              </button>
+            </div>
+            <form
+              onSubmit={handleVerifyEmailCode}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                maxLength={6}
+                value={verifyCodeInput}
+                onChange={(e) =>
+                  setVerifyCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))
+                }
+                placeholder="6-digit code"
+                aria-label="Email confirmation code"
+                className="w-36 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-xs font-mono-tabular tracking-widest text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+              <button
+                type="submit"
+                disabled={verifyingEmailCode || verifyCodeInput.trim().length !== 6}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-700 hover:bg-blue-800 text-white disabled:opacity-50"
+              >
+                {verifyingEmailCode ? 'Confirming...' : 'Confirm & Claim'}
+              </button>
+            </form>
+          </div>
+        )}
 
         {stripeConfigured === false && (
           <div

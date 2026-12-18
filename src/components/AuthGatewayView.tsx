@@ -9,7 +9,6 @@ import {
 import { AFRICAN_COUNTRIES } from '../data/africanCountries';
 import type {
   AuthAccessTier,
-  InstitutionSsoDirectory,
   PlatformPolicyState,
   ResearchInterestOption,
   ResearchRoleOption,
@@ -99,16 +98,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   >(initialModeFromUrl);
 
   const [accessTier, setAccessTier] = useState<AuthAccessTier>('individual');
-  const [allowSelfRegistration, setAllowSelfRegistration] = useState(true);
-  const [requireInstitutionalMfa, setRequireInstitutionalMfa] = useState(false);
-  const [emailConfigured, setEmailConfigured] = useState(true);
-  const [orcidOauthConfigured, setOrcidOauthConfigured] = useState(false);
-  const [institutionalSsoConfigured, setInstitutionalSsoConfigured] =
-    useState(false);
-  const [oryAuthorizeOrigin, setOryAuthorizeOrigin] = useState<string | null>(
-    null
-  );
-  const [directories, setDirectories] = useState<InstitutionSsoDirectory[]>([]);
 
   // Login form state
   const [email, setEmail] = useState(() => {
@@ -126,7 +115,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
       return false;
     }
   });
-  const [instDomain, setInstDomain] = useState('uct.ac.za');
 
   // Sign-up form state
   const [regName, setRegName] = useState('');
@@ -243,31 +231,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
     return () => window.removeEventListener('popstate', onPopState);
   }, [initialUserForOnboarding]);
 
-  useEffect(() => {
-    apiFetch('/api/auth/status')
-      .then((r) => r.json())
-      .then((data) => {
-        setAllowSelfRegistration(data.allowSelfRegistration !== false);
-        setRequireInstitutionalMfa(Boolean(data.requireInstitutionalMfa));
-        setEmailConfigured(data.emailConfigured !== false);
-        setOrcidOauthConfigured(Boolean(data.orcidOauthConfigured));
-        setInstitutionalSsoConfigured(Boolean(data.institutionalSsoConfigured));
-        setOryAuthorizeOrigin(
-          typeof data.oryAuthorizeOrigin === 'string' && data.oryAuthorizeOrigin
-            ? data.oryAuthorizeOrigin
-            : null
-        );
-        if (Array.isArray(data.institutionDirectories)) {
-          setDirectories(data.institutionDirectories);
-          if (data.institutionDirectories[0]?.domain) {
-            setInstDomain(data.institutionDirectories[0].domain);
-          }
-        }
-      })
-      .catch(() => {
-        // fallback silently
-      });
-  }, []);
+
 
   const handleSessionEstablished = (
     user: UserProfile,
@@ -310,8 +274,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
           password,
           accessTier,
           rememberMe,
-          organisationDomain:
-            accessTier === 'institutional' ? instDomain : undefined,
         }),
       });
       const data = await res.json();
@@ -479,7 +441,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   };
 
   const handleOrcidOAuthLogin = async () => {
-    if (!orcidOauthConfigured || submitting) return;
+    if (submitting) return;
     setSubmitting(true);
     setErrorMsg(null);
     try {
@@ -502,7 +464,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
   };
 
   const handleOrySsoLogin = async () => {
-    if (!institutionalSsoConfigured || !oryAuthorizeOrigin || submitting) return;
+    if (submitting) return;
     setSubmitting(true);
     setErrorMsg(null);
     try {
@@ -521,9 +483,14 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
         );
       }
       const parsed = new URL(data.url);
+      const host = parsed.hostname.toLowerCase();
       if (
         parsed.protocol !== 'https:' ||
-        parsed.origin !== oryAuthorizeOrigin ||
+        !host.includes('.') ||
+        Boolean(parsed.username || parsed.password) ||
+        host === 'localhost' ||
+        /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) ||
+        host.includes(':') ||
         parsed.pathname !== '/oauth2/auth'
       ) {
         throw new Error('Unexpected Institutional SSO authorization URL.');
@@ -901,14 +868,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                 </p>
               </div>
 
-              {!emailConfigured && (
-                <div className="text-xs text-amber-800 bg-amber-50/90 px-4 py-3 rounded-lg">
-                  Automated password reset emails are not active yet. Contact{' '}
-                  <span className="font-medium">support@silacia.co.za</span> for
-                  assistance.
-                </div>
-              )}
-
               <form onSubmit={handleRequestReset} className="space-y-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1.5">
@@ -925,7 +884,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                 </div>
                 <button
                   type="submit"
-                  disabled={submitting || !emailConfigured}
+                  disabled={submitting}
                   className="w-full px-5 py-2.5 text-sm font-semibold text-[#F5F6F8] bg-[#101D32] hover:bg-[#192b49] disabled:opacity-50 rounded-lg"
                 >
                   Send Recovery Email
@@ -986,28 +945,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
 
 
           {/* SIGN-UP VIEW */}
-          {gatewayMode === 'signup' && !allowSelfRegistration && (
-            <div className="space-y-4">
-              <h2 className="font-serif-editorial text-2xl font-semibold text-[#101D32]">
-                Self-registration is currently closed.
-              </h2>
-              <p className="text-sm text-slate-600 leading-relaxed">
-                Public researcher self-registration has been disabled by your platform administrator. Sign in with an existing account or contact your institutional administrator.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  navigateGatewayMode('login');
-                  setErrorMsg(null);
-                }}
-                className="text-xs font-semibold text-[#4776A8] hover:underline"
-              >
-                Return to sign in
-              </button>
-            </div>
-          )}
-
-          {gatewayMode === 'signup' && allowSelfRegistration && (
+          {gatewayMode === 'signup' && (
             <form onSubmit={handleRegister} className="space-y-4">
               <div className="space-y-1.5">
                 <h2 className="font-serif-editorial text-3xl font-semibold tracking-tight text-[#101D32]">
@@ -1017,7 +955,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                   Join a new generation of researchers using artificial intelligence
                   to explore knowledge, generate insights and advance discovery.{' '}
                   <span className="font-medium text-[#101D32]">
-                    Includes 100,000 free research tokens on first registration.
+                    Includes 100,000 free research tokens once you confirm your email address.
                   </span>
                 </p>
               </div>
@@ -1046,7 +984,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                     required
                     value={regEmail}
                     onChange={(e) => setRegEmail(e.target.value)}
-                    placeholder="k.boateng@ug.edu.gh"
+                    placeholder="researcher@institution.edu"
                     className="w-full bg-white px-3.5 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
                   />
                 </div>
@@ -1172,25 +1110,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                   </div>
 
                   <form onSubmit={handleLogin} className="space-y-4">
-                    {accessTier === 'institutional' && directories.length > 0 && (
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                          Organisation environment
-                        </label>
-                        <select
-                          value={instDomain}
-                          onChange={(e) => setInstDomain(e.target.value)}
-                          className="w-full bg-white px-3.5 py-2.5 rounded-lg text-sm text-[#101D32] focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
-                        >
-                          {directories.map((dir) => (
-                            <option key={dir.domain} value={dir.domain}>
-                              {dir.name} ({dir.domain})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
-
                     <div>
                       <label className="block text-xs font-medium text-slate-600 mb-1.5">
                         Email address
@@ -1202,7 +1121,7 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                         onChange={(e) => setEmail(e.target.value)}
                         placeholder={
                           accessTier === 'institutional'
-                            ? `scholar@${instDomain}`
+                            ? 'scholar@institution.edu'
                             : 'researcher@institution.org'
                         }
                         className="w-full bg-white px-4 py-3 rounded-lg text-sm text-[#101D32] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#4776A8]"
@@ -1261,12 +1180,6 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
                     </button>
                   </form>
 
-                  {accessTier === 'institutional' && requireInstitutionalMfa && (
-                    <div className="text-[11px] text-[#101D32] bg-white px-3.5 py-2.5 rounded-lg">
-                      Institutional MFA policy is active: a 6-digit verification challenge is required on sign-in.
-                    </div>
-                  )}
-
                   {accessTier === 'administrator' && (
                     <div className="text-[11px] text-[#101D32] bg-white px-3.5 py-2.5 rounded-lg leading-relaxed">
                       Administrator sign-in uses your individual account password and a mandatory 6-digit email verification code. Initial administrator access is granted directly in the database.
@@ -1275,96 +1188,78 @@ export const AuthGatewayView: React.FC<AuthGatewayViewProps> = ({
 
                   {accessTier === 'individual' && (
                     <>
-                      {orcidOauthConfigured && (
-                        <>
-                          <div className="flex items-center gap-3">
-                            <div className="h-px flex-1 bg-slate-300/70" />
-                            <span className="text-[11px] font-medium tracking-[0.14em] uppercase text-slate-400">
-                              OR CONTINUE WITH
-                            </span>
-                            <div className="h-px flex-1 bg-slate-300/70" />
-                          </div>
+                      <div className="flex items-center gap-3">
+                        <div className="h-px flex-1 bg-slate-300/70" />
+                        <span className="text-[11px] font-medium tracking-[0.14em] uppercase text-slate-400">
+                          OR CONTINUE WITH
+                        </span>
+                        <div className="h-px flex-1 bg-slate-300/70" />
+                      </div>
 
-                          <button
-                            type="button"
-                            disabled={submitting}
-                            onClick={handleOrcidOAuthLogin}
-                            className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs bg-white hover:bg-slate-100 disabled:opacity-50 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
-                          >
-                            <UserCheck className="w-3.5 h-3.5 text-[#D5B46B]" />
-                            Continue with ORCID iD
-                          </button>
-                        </>
-                      )}
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={handleOrcidOAuthLogin}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs bg-white hover:bg-slate-100 disabled:opacity-50 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <UserCheck className="w-3.5 h-3.5 text-[#D5B46B]" />
+                        Continue with ORCID iD
+                      </button>
 
-                      {allowSelfRegistration ? (
-                        <div className="text-center text-xs text-slate-600 pt-1">
-                          New to the platform?{' '}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              navigateGatewayMode('signup');
-                              setErrorMsg(null);
-                            }}
-                            className="font-semibold text-[#4776A8] hover:underline"
-                          >
-                            Create an account
-                          </button>
-                        </div>
-                      ) : (
-                        <p className="text-center text-[11px] text-slate-500 pt-1">
-                          Public self-registration is disabled by your administrator.
-                        </p>
-                      )}
+                      <div className="text-center text-xs text-slate-600 pt-1">
+                        New to the platform?{' '}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigateGatewayMode('signup');
+                            setErrorMsg(null);
+                          }}
+                          className="font-semibold text-[#4776A8] hover:underline"
+                        >
+                          Create an account
+                        </button>
+                      </div>
                     </>
                   )}
 
                   {accessTier === 'institutional' && (
                     <>
-                      {institutionalSsoConfigured && (
-                        <>
-                          <div className="flex items-center gap-3">
-                            <div className="h-px flex-1 bg-slate-300/70" />
-                            <span className="text-[11px] font-medium tracking-[0.14em] uppercase text-slate-400">
-                              OR CONTINUE WITH
-                            </span>
-                            <div className="h-px flex-1 bg-slate-300/70" />
-                          </div>
+                      <div className="flex items-center gap-3">
+                        <div className="h-px flex-1 bg-slate-300/70" />
+                        <span className="text-[11px] font-medium tracking-[0.14em] uppercase text-slate-400">
+                          OR CONTINUE WITH
+                        </span>
+                        <div className="h-px flex-1 bg-slate-300/70" />
+                      </div>
 
-                          <button
-                            type="button"
-                            disabled={submitting}
-                            onClick={handleOrySsoLogin}
-                            className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs bg-white hover:bg-slate-100 disabled:opacity-50 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
-                          >
-                            <ShieldCheck className="w-3.5 h-3.5 text-[#D5B46B]" />
-                            Continue with Institutional SSO
-                          </button>
-                        </>
-                      )}
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={handleOrySsoLogin}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs bg-white hover:bg-slate-100 disabled:opacity-50 text-[#101D32] font-medium rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5 text-[#D5B46B]" />
+                        Continue with Institutional SSO
+                      </button>
 
                       <div className="space-y-2 text-center text-xs text-slate-600 pt-1">
                         <p className="text-[11px] text-slate-500 leading-relaxed">
-                          {institutionalSsoConfigured
-                            ? "Sign in with your accredited institutional email and password, or continue directly with your organisation's SSO identity."
-                            : 'Sign in with your accredited institutional email and password. External SAML 2.0 / OIDC identity federation is enabled per partner once connected by an administrator.'}
+                          Sign in with your accredited institutional email and password, or continue with your organisation&apos;s SSO identity when enabled.
                         </p>
-                        {allowSelfRegistration && (
-                          <div>
-                            First time here?{' '}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRegEmail('');
-                                navigateGatewayMode('signup');
-                                setErrorMsg(null);
-                              }}
-                              className="font-semibold text-[#4776A8] hover:underline"
-                            >
-                              Register with your institutional email
-                            </button>
-                          </div>
-                        )}
+                        <div>
+                          First time here?{' '}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRegEmail('');
+                              navigateGatewayMode('signup');
+                              setErrorMsg(null);
+                            }}
+                            className="font-semibold text-[#4776A8] hover:underline"
+                          >
+                            Register with your institutional email
+                          </button>
+                        </div>
                       </div>
                     </>
                   )}

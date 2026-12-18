@@ -23,6 +23,12 @@ delete process.env.RESEND_API_KEY;
 delete process.env.GEMINI_API_KEY;
 delete process.env.ORCID_CLIENT_ID;
 delete process.env.ORCID_CLIENT_SECRET;
+delete process.env.K_SERVICE;
+delete process.env.TRUST_PROXY;
+delete process.env.TRUSTED_CLIENT_IP_HEADER;
+delete process.env.APP_URL;
+delete process.env.PUBLIC_APP_URL;
+delete process.env.ALLOWED_ORIGINS;
 for (const k of Object.keys(process.env)) {
   if (/^DEEP_?SEEK/i.test(k)) delete process.env[k];
 }
@@ -39,11 +45,13 @@ const {
   adminUpdatePolicy,
   assertSessionSecretReady,
   completeVerifiedOrcidLogin,
+  completeVerifiedOryLogin,
   linkVerifiedOrcidToUser,
   unlinkOrcidFromUser,
 } = await import('../server/auth.ts');
 const {
   DEFAULT_DATA_RESIDENCY,
+  assertDatabaseReady,
   getAdminPolicy,
   getUserByEmail,
   insertOAuthState,
@@ -475,7 +483,7 @@ describe('SILACIA security & metering regression suite', () => {
     assert.equal(ingestOver1Mb.status, 200);
   });
 
-  it('H4: persists rate limits in DB and ignores spoofed leftmost X-Forwarded-For', async () => {
+  it('H4: persists rate limits in DB, ignores X-Forwarded-For on direct hits, and honors trusted proxy headers only behind a proxy peer', async () => {
     const key = `test-rl-${Date.now()}`;
     const first = await checkRateLimit({ key, limit: 2, windowMs: 60_000 });
     const second = await checkRateLimit({ key, limit: 2, windowMs: 60_000 });
@@ -484,25 +492,61 @@ describe('SILACIA security & metering regression suite', () => {
     assert.equal(second.allowed, true);
     assert.equal(third.allowed, false);
 
-    const app = await createApp({ includeFrontend: false, schemaReady: true });
-    assert.equal(app.get('trust proxy'), 1);
+    const directApp = await createApp({ includeFrontend: false, schemaReady: true });
+    assert.equal(directApp.get('trust proxy'), false);
 
-    const proxyApp = express();
-    proxyApp.set('trust proxy', 1);
-    proxyApp.get('/ip', (req, res) => res.json({ ip: getClientIp(req) }));
-    const proxySrv = http.createServer(proxyApp);
+    const probeApp = express();
+    probeApp.get('/ip', (req, res) => res.json({ ip: getClientIp(req) }));
+    const probeSrv = http.createServer(probeApp);
     await new Promise<void>((resolve) =>
-      proxySrv.listen(0, '127.0.0.1', () => resolve())
+      probeSrv.listen(0, '127.0.0.1', () => resolve())
     );
     try {
-      const pAddr = proxySrv.address() as AddressInfo;
-      const ipRes = await fetch(`http://127.0.0.1:${pAddr.port}/ip`, {
+      const pAddr = probeSrv.address() as AddressInfo;
+
+      // Direct mode: X-Forwarded-For is completely ignored.
+      const directRes = await fetch(`http://127.0.0.1:${pAddr.port}/ip`, {
         headers: { 'X-Forwarded-For': '1.2.3.4, 203.0.113.9' },
       });
-      const ipJson = (await ipRes.json()) as { ip: string };
-      assert.equal(ipJson.ip, '203.0.113.9');
+      assert.equal(((await directRes.json()) as { ip: string }).ip, '127.0.0.1');
+
+      // Explicit platform header mode: honors CF-Connecting-IP only, never falls back to XFF.
+      process.env.TRUSTED_CLIENT_IP_HEADER = 'cf-connecting-ip';
+      const cfRes = await fetch(`http://127.0.0.1:${pAddr.port}/ip`, {
+        headers: {
+          'CF-Connecting-IP': '198.51.100.77',
+          'X-Forwarded-For': '1.2.3.4, 203.0.113.9',
+        },
+      });
+      assert.equal(((await cfRes.json()) as { ip: string }).ip, '198.51.100.77');
+
+      const cfMissingRes = await fetch(`http://127.0.0.1:${pAddr.port}/ip`, {
+        headers: { 'X-Forwarded-For': '1.2.3.4, 203.0.113.9' },
+      });
+      assert.equal(((await cfMissingRes.json()) as { ip: string }).ip, '127.0.0.1');
+      delete process.env.TRUSTED_CLIENT_IP_HEADER;
+
+      // Cloud Run mode (K_SERVICE set): takes rightmost XFF hop from private/loopback peer.
+      process.env.K_SERVICE = 'silacia-test';
+      const cloudRunApp = await createApp({ includeFrontend: false, schemaReady: true });
+      assert.equal(cloudRunApp.get('trust proxy'), 1);
+
+      const xffRes = await fetch(`http://127.0.0.1:${pAddr.port}/ip`, {
+        headers: { 'X-Forwarded-For': '1.2.3.4, 203.0.113.9' },
+      });
+      assert.equal(((await xffRes.json()) as { ip: string }).ip, '203.0.113.9');
+
+      // Even with proxy trust enabled, a direct public TCP peer cannot spoof XFF.
+      const fakePublicReq = {
+        headers: { 'x-forwarded-for': '203.0.113.9' },
+        socket: { remoteAddress: '198.51.100.5' },
+      } as unknown as express.Request;
+      assert.equal(getClientIp(fakePublicReq), '198.51.100.5');
     } finally {
-      await new Promise<void>((resolve) => proxySrv.close(() => resolve()));
+      delete process.env.TRUSTED_CLIENT_IP_HEADER;
+      delete process.env.K_SERVICE;
+      delete process.env.TRUST_PROXY;
+      await new Promise<void>((resolve) => probeSrv.close(() => resolve()));
     }
   });
 
@@ -525,12 +569,13 @@ describe('SILACIA security & metering regression suite', () => {
     try {
       const dAddr = degradedSrv.address() as AddressInfo;
       const dUrl = `http://127.0.0.1:${dAddr.port}`;
-      const health = (await (await fetch(`${dUrl}/api/health`)).json()) as {
-        schemaReady: boolean;
-        status: string;
-      };
-      assert.equal(health.schemaReady, false);
+      const health = (await (await fetch(`${dUrl}/api/health`)).json()) as Record<
+        string,
+        unknown
+      >;
+      assert.equal(health.ok, false);
       assert.equal(health.status, 'degraded');
+      assert.equal('schemaReady' in health, false);
 
       const blocked = await fetch(`${dUrl}/api/research/stream`, {
         method: 'POST',
@@ -895,7 +940,10 @@ describe('SILACIA security & metering regression suite', () => {
       }),
     });
 
-    await reserveResearchTokensInDb({
+    withSqlite((db) => {
+      db.prepare('UPDATE users SET token_balance = 100 WHERE id = ?').run(userId);
+    });
+    const resDel = await reserveResearchTokensInDb({
       reservationId: 'res_del',
       userId,
       amount: 10,
@@ -904,6 +952,7 @@ describe('SILACIA security & metering regression suite', () => {
       maxConcurrent: 2,
       ttlSeconds: 300,
     });
+    assert.equal(resDel.ok, true);
 
     await saveAuthChallenge({
       id: 'ch_del',
@@ -1133,5 +1182,353 @@ describe('SILACIA security & metering regression suite', () => {
       delete process.env.DEEPSEEK_API_KEY_2;
       resetDeepSeekCooldownsForTests();
     }
+  });
+
+  it('M15: withholds welcome grant and institutional upgrade until email confirmation (and for unverified Ory SSO)', async () => {
+    const unauthSend = await fetch(`${baseUrl}/api/auth/email/send-verification`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'SILACIA-App' },
+    });
+    assert.equal(unauthSend.status, 401);
+
+    const unauthVerify = await fetch(`${baseUrl}/api/auth/email/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SILACIA-App',
+      },
+      body: JSON.stringify({ code: '123456' }),
+    });
+    assert.equal(unauthVerify.status, 401);
+
+    // Register with an accredited domain; must start at 0 tokens and individual tier (no directory leak).
+    const reg = await registerUser('verify-me@uct.ac.za');
+    assert.equal(reg.res.status, 200);
+    assert.ok(reg.cookie);
+    assert.equal(reg.body.emailVerificationRequired, true);
+    const user = reg.body.user as Record<string, unknown>;
+    const userId = String(user.id);
+    assert.equal(user.tokenBalance, 0);
+    assert.equal(user.welcomeBonusGranted, false);
+    assert.equal(user.accessTier, 'individual');
+    assert.equal(user.organisation, 'Test Institute');
+
+    // Re-opening SQLite must NOT auto-backfill 100,000 tokens to unconfirmed accounts.
+    resetSqliteForTests();
+    const reopened = await getUserByEmail('verify-me@uct.ac.za');
+    assert.ok(reopened);
+    assert.equal(reopened.profile.tokenBalance, 0);
+    assert.equal(reopened.profile.welcomeBonusGranted, false);
+
+    // Paid AI route is blocked (402) before confirmation.
+    const blockedPaid = await fetch(`${baseUrl}/api/discover`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SILACIA-App',
+        Cookie: `${SESSION_COOKIE_NAME}=${reg.cookie}`,
+      },
+      body: JSON.stringify({
+        query: 'renewable grid',
+        includeWebGrounding: true,
+        includeOpenAlex: false,
+        includeCrossref: false,
+        includeArxiv: false,
+      }),
+    });
+    assert.equal(blockedPaid.status, 402);
+
+    // Seed challenge and verify wrong code fails while valid 6-digit code grants 100,000 once + upgrades tier.
+    await saveAuthChallenge({
+      id: 'emv_test_1',
+      kind: 'email_verify',
+      userIdOrEmail: userId,
+      secretCode: sha256Hex('482913'),
+      expiresAt: Date.now() + 60_000,
+      attempts: 0,
+    });
+
+    const badVerify = await fetch(`${baseUrl}/api/auth/email/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SILACIA-App',
+        Cookie: `${SESSION_COOKIE_NAME}=${reg.cookie}`,
+      },
+      body: JSON.stringify({ challengeId: 'emv_test_1', code: '000000' }),
+    });
+    assert.equal(badVerify.status, 401);
+
+    const okVerify = await fetch(`${baseUrl}/api/auth/email/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SILACIA-App',
+        Cookie: `${SESSION_COOKIE_NAME}=${reg.cookie}`,
+      },
+      body: JSON.stringify({ challengeId: 'emv_test_1', code: '482913' }),
+    });
+    assert.equal(okVerify.status, 200);
+    const okBody = (await okVerify.json()) as {
+      granted: boolean;
+      tokenBalance: number;
+      user: Record<string, unknown>;
+    };
+    assert.equal(okBody.granted, true);
+    assert.equal(okBody.tokenBalance, 100_000);
+    assert.equal(okBody.user.welcomeBonusGranted, true);
+    assert.equal(okBody.user.accessTier, 'institutional');
+
+    // Replaying cannot double-grant.
+    const replayVerify = await fetch(`${baseUrl}/api/auth/email/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SILACIA-App',
+        Cookie: `${SESSION_COOKIE_NAME}=${reg.cookie}`,
+      },
+      body: JSON.stringify({ challengeId: 'emv_test_1', code: '482913' }),
+    });
+    assert.equal(replayVerify.status, 200);
+    const replayBody = (await replayVerify.json()) as {
+      granted: boolean;
+      alreadyGranted: boolean;
+      tokenBalance: number;
+    };
+    assert.equal(replayBody.granted, false);
+    assert.equal(replayBody.alreadyGranted, true);
+    assert.equal(replayBody.tokenBalance, 100_000);
+
+    // End-to-end send-verification via mocked Resend API.
+    const prevFetch = globalThis.fetch;
+    process.env.RESEND_API_KEY = 're_test_mock_key_123456';
+    let capturedEmailText = '';
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === 'https://api.resend.com/emails') {
+          const payload = JSON.parse(String(init?.body || '{}')) as { text?: string };
+          capturedEmailText = payload.text || '';
+          return new Response(JSON.stringify({ id: 'msg_1' }), { status: 200 });
+        }
+        return prevFetch(input, init);
+      }) as typeof fetch;
+
+      const reg2 = await registerUser('verify-resend@example.org');
+      assert.equal(reg2.res.status, 200);
+      assert.ok(reg2.cookie);
+      assert.equal(reg2.body.verificationEmailSent, true);
+      assert.equal((reg2.body.user as Record<string, unknown>).tokenBalance, 0);
+      const match = capturedEmailText.match(/\b(\d{6})\b/);
+      assert.ok(match, 'expected 6-digit confirmation code in email body');
+
+      const confirm2 = await fetch(`${baseUrl}/api/auth/email/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SILACIA-App',
+          Cookie: `${SESSION_COOKIE_NAME}=${reg2.cookie}`,
+        },
+        body: JSON.stringify({ code: match[1] }),
+      });
+      assert.equal(confirm2.status, 200);
+      const confirm2Body = (await confirm2.json()) as {
+        granted: boolean;
+        tokenBalance: number;
+      };
+      assert.equal(confirm2Body.granted, true);
+      assert.equal(confirm2Body.tokenBalance, 100_000);
+    } finally {
+      globalThis.fetch = prevFetch;
+      delete process.env.RESEND_API_KEY;
+    }
+
+    // Ory SSO grants welcome tokens only when email_verified is true.
+    const oryUnverified = await completeVerifiedOryLogin({
+      oryIdentityId: 'ory-sub-unverified',
+      email: 'unverified-ory@example.org',
+      emailVerified: false,
+      fullName: 'Unverified Ory',
+    });
+    assert.ok('user' in oryUnverified);
+    assert.equal(oryUnverified.user.tokenBalance, 0);
+    assert.equal(oryUnverified.user.welcomeBonusGranted, false);
+
+    const oryVerified = await completeVerifiedOryLogin({
+      oryIdentityId: 'ory-sub-verified',
+      email: 'verified-ory@example.org',
+      emailVerified: true,
+      fullName: 'Verified Ory',
+    });
+    assert.ok('user' in oryVerified);
+    assert.equal(oryVerified.user.tokenBalance, 100_000);
+    assert.equal(oryVerified.user.welcomeBonusGranted, true);
+  });
+
+  it('M16: refuses to start or open local SQLite in production without Supabase', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    resetSqliteForTests();
+    try {
+      process.env.NODE_ENV = 'production';
+      assert.throws(() => assertDatabaseReady(), /SUPABASE_URL/);
+      await assert.rejects(
+        () => getUserByEmail('nobody@example.org'),
+        /SQLite in production/i
+      );
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      resetSqliteForTests();
+    }
+  });
+
+  it('L18: anonymous /api/health and /api/auth/status return minimal liveness only; admin overview keeps details', async () => {
+    const health = (await (await fetch(`${baseUrl}/api/health`)).json()) as Record<
+      string,
+      unknown
+    >;
+    assert.deepEqual(Object.keys(health).sort(), ['ok', 'status', 'timestamp']);
+    assert.equal(health.ok, true);
+    assert.equal(health.status, 'operational');
+
+    const authStatus = (await (
+      await fetch(`${baseUrl}/api/auth/status`)
+    ).json()) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(authStatus).sort(), ['ok', 'status']);
+    assert.equal(authStatus.ok, true);
+    assert.equal('institutionDirectories' in authStatus, false);
+    assert.equal('oryAuthorizeOrigin' in authStatus, false);
+    assert.equal('emailConfigured' in authStatus, false);
+    assert.equal('orcidOauthConfigured' in authStatus, false);
+    assert.equal('institutionalSsoConfigured' in authStatus, false);
+
+    const unauthAdmin = await fetch(`${baseUrl}/api/admin/overview`);
+    assert.equal(unauthAdmin.status, 401);
+
+    const reg = await registerUser('l18-admin@example.org');
+    assert.equal(reg.res.status, 200);
+    assert.ok(reg.cookie);
+    const userId = String((reg.body.user as Record<string, unknown>).id);
+
+    const nonAdmin = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: {
+        'X-Requested-With': 'SILACIA-App',
+        Cookie: `${SESSION_COOKIE_NAME}=${reg.cookie}`,
+      },
+    });
+    assert.equal(nonAdmin.status, 403);
+
+    withSqlite((db) => {
+      db.prepare(`UPDATE users SET access_tier = 'administrator' WHERE id = ?`).run(
+        userId
+      );
+    });
+
+    const adminRes = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: {
+        'X-Requested-With': 'SILACIA-App',
+        Cookie: `${SESSION_COOKIE_NAME}=${reg.cookie}`,
+      },
+    });
+    assert.equal(adminRes.status, 200);
+    const adminBody = (await adminRes.json()) as {
+      institutionDirectories: unknown[];
+      configuration: Record<string, unknown>;
+    };
+    assert.ok(Array.isArray(adminBody.institutionDirectories));
+    assert.ok(adminBody.institutionDirectories.length > 0);
+    assert.equal('geminiConfigured' in adminBody.configuration, true);
+    assert.equal('supabaseConfigured' in adminBody.configuration, true);
+    assert.equal('schemaReady' in adminBody.configuration, true);
+    assert.equal('deepseekConfigured' in adminBody.configuration, true);
+    assert.equal('emailConfigured' in adminBody.configuration, true);
+  });
+
+  it('L19: CSRF check validates Origin/Referer against configured app origins and ignores X-Forwarded-Host', async () => {
+    const prevAppUrl = process.env.APP_URL;
+    const prevPublicUrl = process.env.PUBLIC_APP_URL;
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      process.env.APP_URL = 'https://ais-dev-example.europe-west2.run.app';
+      process.env.PUBLIC_APP_URL = 'https://app.example.org';
+
+      const spoofed = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://evil.example',
+          'X-Forwarded-Host': 'evil.example',
+        },
+      });
+      assert.equal(spoofed.status, 403);
+
+      const spoofedWithHeader = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://evil.example',
+          'X-Forwarded-Host': 'evil.example',
+          'X-Requested-With': 'SILACIA-App',
+        },
+      });
+      assert.equal(spoofedWithHeader.status, 403);
+
+      const spoofedReferer = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Referer: 'https://evil.example/phish',
+          'X-Forwarded-Host': 'evil.example',
+        },
+      });
+      assert.equal(spoofedReferer.status, 403);
+
+      const validPublic = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.org',
+          'X-Forwarded-Host': 'evil.example',
+        },
+      });
+      assert.equal(validPublic.status, 200);
+
+      const validPairedPreview = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://ais-pre-example.europe-west2.run.app',
+        },
+      });
+      assert.equal(validPairedPreview.status, 200);
+
+      process.env.NODE_ENV = 'production';
+      const loopbackInProd = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Origin: 'http://127.0.0.1:3000',
+          'X-Forwarded-Host': '127.0.0.1:3000',
+        },
+      });
+      assert.equal(loopbackInProd.status, 403);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+      if (prevPublicUrl === undefined) delete process.env.PUBLIC_APP_URL;
+      else process.env.PUBLIC_APP_URL = prevPublicUrl;
+    }
+  });
+
+  it('M17, L20 & L21: discloses DeepSeek subprocessor, scrubs personal admin email, and ignores .env files', () => {
+    const docs = fs.readFileSync(path.resolve('src/data/platformDocuments.ts'), 'utf8');
+    assert.match(docs, /DeepSeek/);
+    assert.match(docs, /People’s Republic of China/);
+
+    const schema = fs.readFileSync(path.resolve('supabase/schema.sql'), 'utf8');
+    assert.match(schema, /admin@example\.org/);
+    assert.equal(/simao|lusimadio/i.test(schema), false);
+
+    const gitignoreLines = fs
+      .readFileSync(path.resolve('.gitignore'), 'utf8')
+      .split(/\r?\n/)
+      .map((l) => l.trim());
+    assert.equal(gitignoreLines.includes('.env'), true);
+    assert.equal(gitignoreLines.includes('.env.*'), true);
+    assert.equal(gitignoreLines.includes('!.env.example'), true);
   });
 });

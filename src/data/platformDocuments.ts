@@ -23,8 +23,8 @@ export interface PlatformDocument {
   sections: PlatformDocumentSection[];
 }
 
-const EFFECTIVE_DATE = '2026-12-17';
-const DOC_VERSION = 'v2.2';
+const EFFECTIVE_DATE = '2026-12-18';
+const DOC_VERSION = 'v2.3';
 
 export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
   {
@@ -118,7 +118,7 @@ export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
       'Contractual terms governing access tiers, researcher responsibilities, token allocations, intellectual property rights, and service continuity.',
     keyTakeaways: [
       'You retain all intellectual property rights in your research questions, uploaded source documents, datasets, and exported manuscripts.',
-      'New Individual and Institutional accounts receive 100,000 free tokens on initial registration; additional tokens are priced at $3.00 USD per 1,000,000 tokens.',
+      'New Individual and Institutional accounts receive 100,000 free tokens after confirming their email address (or via verified ORCID or SSO sign-in with a verified email); additional tokens are priced at $3.00 USD per 1,000,000 tokens.',
       'AI-generated synthesis outputs must undergo scholarly human verification before formal publication or policy adoption.',
     ],
     sections: [
@@ -132,7 +132,7 @@ export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
       {
         heading: '2. Token Usage & Billing Terms',
         paragraphs: [
-          'Each non-administrator account receives a one-time 100,000-token welcome balance upon first registration. Completed Command Centre investigations deduct between 10 and 100 tokens based on selected methodology depth and evidence coverage; failed runs incur zero charges.',
+          'Each non-administrator account receives a one-time 100,000-token welcome balance once email confirmation is completed (or upon verified ORCID sign-in or institutional SSO sign-in with a verified email address). Completed Command Centre investigations reserve 100 tokens upfront and settle between 10 and 100 tokens based on actual server work completed; runs that fail before any model call incur zero charges, while runs interrupted after model calls settle only for completed calls.',
           'Additional token packs may be purchased in increments of 1,000,000 tokens at $3.00 USD per pack via Stripe Hosted Checkout; SILACIA does not store payment card numbers. Tokens are credited automatically upon verified payment confirmation from Stripe. Billing, receipt, or refund inquiries may be directed to support@silacia.co.za. Administrator governance accounts are exempt from token consumption.',
         ],
       },
@@ -168,7 +168,7 @@ export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
         bullets: [
           'No unauthorized penetration testing or probing of institutional SSO or admin APIs.',
           'No submission of unlawful, defamatory, or non-consensual sensitive personal records into RAG document ingestion.',
-          'No sharing of administrator passcodes or institutional credentials outside authorized personnel.',
+          'No sharing of administrator credentials or institutional accounts outside authorized personnel.',
         ],
       },
     ],
@@ -325,20 +325,21 @@ export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
       'Inventory and governance standards for external infrastructure, payment processors, transactional email providers, generative model APIs, and open academic registries integrated by SILACIA.',
     keyTakeaways: [
       'Open scholarly queries reach public academic APIs (OpenAlex, Crossref, arXiv, World Bank) using search terms or country codes only.',
-      'LLM inference executes via server-side Google Gemini API endpoints, persistent application data is stored in Supabase PostgreSQL (or local SQLite in development), and token top-up payments are processed through Stripe, Inc.',
-      'Optional transactional email (Resend), scholar sign-in (ORCID OAuth 2.0), and institutional SSO (Ory Network) operate strictly when enabled for authentication and account recovery.',
+      'Server-side LLM text inference executes primarily through the DeepSeek API when configured, while Google Gemini provides live web-search grounding, PDF text extraction, and automatic fallback. Persistent application data is stored in Supabase PostgreSQL (or local SQLite in development only), and token top-up payments are processed through Stripe, Inc.',
+      'Optional transactional email (Resend), scholar sign-in (ORCID OAuth 2.0), and institutional SSO (Ory Network) operate strictly when enabled for email confirmation, authentication, and account recovery.',
     ],
     sections: [
       {
         heading: '1. Categories of External Providers',
         paragraphs: [
-          'SILACIA engages external subprocessors strictly for defined operational purposes and minimizes personal data shared with each provider. Authenticated account credentials are never transmitted to bibliographic search registries.',
+          'SILACIA engages external subprocessors strictly for defined operational purposes and minimizes personal data shared with each provider. Authenticated account credentials are never transmitted to AI model providers or bibliographic search registries.',
         ],
         bullets: [
-          'Google (Cloud Run Hosting & Gemini API): Application hosting and server-side generative model inference for research synthesis, PDF text extraction, and data analysis.',
+          'DeepSeek (Hangzhou DeepSeek Artificial Intelligence Basic Technology Research Co., Ltd. — DeepSeek API, when configured): Primary server-side text inference provider for research planning, multi-agent synthesis, debate verification, gap discovery, multilingual translation, observatory briefs, and Data Lab analysis. Research prompts, scholarly abstracts, uploaded library excerpts, and dataset summaries are transmitted solely to fulfill the requested inference.',
+          'Google (Cloud Run Hosting & Gemini API): Application hosting and server-side generative model inference for live web-search grounding, PDF text extraction, and automatic fallback (or primary text inference when DeepSeek keys are not configured or unavailable).',
           'Supabase (PostgreSQL Database): Hosted relational database storing user accounts, workspace artifacts, token ledgers, OAuth state, and rate-limit records in the configured project region.',
           'Stripe, Inc.: Hosted checkout and payment processing for research token purchases ($3.00 USD per 1,000,000 tokens). SILACIA receives verified payment confirmation metadata and does not store payment card numbers.',
-          'Resend (when enabled): Transactional email delivery strictly for 6-digit multi-factor authentication verification codes, password recovery links, and administrator delivery tests.',
+          'Resend (when enabled): Transactional email delivery strictly for email address confirmation codes (to unlock the welcome token grant), 6-digit multi-factor authentication codes, password recovery links, and administrator delivery tests.',
           'ORCID (when enabled): Optional OAuth 2.0 scholar authentication and account linking (orcid.org). Author attribution is recorded strictly from the OAuth code exchange.',
           'Ory Network (when enabled): Optional OIDC/SAML 2.0 institutional single sign-on federation.',
           'Open Scholarly & Statistical Registries: OpenAlex, Crossref, arXiv, and the World Bank API, queried using search terms or country codes to retrieve verified citations and indicators.',
@@ -357,14 +358,16 @@ export const PLATFORM_DOCUMENTS: PlatformDocument[] = [
     summary:
       'Legal and architectural disclosures governing cross-border scientific collaboration and single-region hosting of SILACIA.',
     keyTakeaways: [
-      'SILACIA operates as a single-region deployment whose hosting region is determined by your Supabase PostgreSQL project and Google Cloud Run service settings.',
+      'Persistent application data stays in the single-region Supabase PostgreSQL project and Google Cloud Run hosting region configured by your deployment.',
+      'Transient AI inference requests cross borders to the active model provider APIs — including DeepSeek API endpoints in the People’s Republic of China when DeepSeek is configured, and Google Gemini API endpoints.',
       'Cross-border transfers rely on recognized statutory safeguards under POPIA Section 72, GDPR Chapter V, and the AU Data Policy Framework.',
     ],
     sections: [
       {
-        heading: '1. Hosting Region & Data Governance',
+        heading: '1. Hosting Region, Inference Transfers & Data Governance',
         paragraphs: [
-          'Data residency for SILACIA is managed at the infrastructure layer (Supabase PostgreSQL and Google Cloud Run deployment region) rather than switched per user inside the application. The Admin Console displays the active single-region posture as read-only.',
+          'Persistent data residency for SILACIA is managed at the infrastructure layer (Supabase PostgreSQL and Google Cloud Run deployment region) rather than switched per user inside the application. The Admin Console displays the active single-region posture as read-only.',
+          'When you run an AI-assisted workflow (research synthesis, gap discovery, observatory briefs, PDF text extraction, or Data Lab analysis), the relevant research prompt, document text excerpts, or summary statistics are transmitted over HTTPS to the active inference subprocessor — DeepSeek API (People’s Republic of China) for primary text inference when configured, and Google Gemini API for web-search grounding, PDF extraction, and fallback — strictly to return the requested output. Researchers handling data subject to strict local-processing mandates should avoid submitting restricted personal records to AI-analyzed workflows and confirm the active provider with their administrator.',
         ],
       },
     ],

@@ -59,8 +59,10 @@ interface AdminOverviewData {
     oryAuthorizeUrl?: string;
     oryTokenUrl?: string;
     oryCallbackUrl?: string;
+    supabaseConfigured?: boolean;
     databaseMode: string;
     schemaReady?: boolean;
+    geminiConfigured?: boolean;
     aiPrimaryProvider?: 'deepseek' | 'gemini' | 'none';
     deepseekConfigured?: boolean;
     deepseekKeyCount?: number;
@@ -697,9 +699,9 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                             role="alert"
                             className="text-[11px] text-amber-700 dark:text-amber-400"
                           >
-                            Database migration pending: apply{' '}
+                            Database migration pending: apply the SQL migrations in{' '}
                             <span className="font-mono-tabular">
-                              supabase/migrations/20261218_security_hardening.sql
+                              supabase/migrations/
                             </span>{' '}
                             in Supabase SQL Editor to enable metering and paywall functions.
                           </div>

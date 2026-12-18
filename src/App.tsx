@@ -1443,6 +1443,7 @@ export default function App() {
             setCheckoutReturn(null);
           }}
           onBalanceUpdated={handleBalanceUpdated}
+          onUserUpdated={(updatedUser) => setCurrentUser(updatedUser)}
         />
       )}
     </div>

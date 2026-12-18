@@ -46,9 +46,11 @@ export interface AdminPolicySettings {
   claimedAdminEmail: string | null;
 }
 
+export type AuthChallengeKind = 'mfa' | 'reset' | 'email_verify';
+
 export interface AuthChallengeRecord {
   id: string;
-  kind: 'mfa' | 'reset';
+  kind: AuthChallengeKind;
   userIdOrEmail: string;
   secretCode: string;
   expiresAt: number;
@@ -170,6 +172,18 @@ export function getDatabaseMode(): DatabaseMode {
   return isSupabaseConfigured() ? 'supabase_postgres' : 'local_sqlite';
 }
 
+export function assertDatabaseReady(): void {
+  if (isSupabaseConfigured()) return;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'Refusing to start in production: SUPABASE_URL (HTTPS) and SUPABASE_SERVICE_ROLE_KEY must be set.'
+    );
+  }
+  console.warn(
+    '[SILACIA] Warning: SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing. Using local SQLite fallback (development only).'
+  );
+}
+
 let cachedSupabase: { cacheKey: string; client: SupabaseClient } | null = null;
 
 function getSupabaseClient(): SupabaseClient | null {
@@ -256,6 +270,11 @@ export function resetSqliteForTests(): void {
 }
 
 function getSqliteDb(): DatabaseSync {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'Refusing to open local SQLite in production: SUPABASE_URL (HTTPS) and SUPABASE_SERVICE_ROLE_KEY must be set.'
+    );
+  }
   const customPath = (process.env.SILACIA_SQLITE_PATH || '').trim();
   const dbPath = customPath
     ? path.resolve(customPath)
@@ -497,42 +516,6 @@ function getSqliteDb(): DatabaseSync {
     db.exec(
       'ALTER TABLE auth_challenges ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0'
     );
-  }
-
-  const ungrantedNonAdmins = db
-    .prepare(
-      `SELECT id, token_balance FROM users WHERE access_tier != 'administrator' AND welcome_bonus_granted = 0`
-    )
-    .all() as Array<{ id: string; token_balance: number }>;
-
-  if (ungrantedNonAdmins.length > 0) {
-    const grantTs = new Date().toISOString();
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const updateStmt = db.prepare(
-        `UPDATE users SET token_balance = token_balance + 100000, welcome_bonus_granted = 1 WHERE id = ?`
-      );
-      const txStmt = db.prepare(
-        `INSERT OR IGNORE INTO token_transactions (id, user_id, kind, tokens_delta, balance_after, amount_usd_cents, reference_id, description, created_at)
-         VALUES (?, ?, 'welcome_grant', 100000, ?, NULL, ?, ?, ?)`
-      );
-      for (const u of ungrantedNonAdmins) {
-        const nextBalance = Number(u.token_balance ?? 0) + 100000;
-        updateStmt.run(u.id);
-        txStmt.run(
-          `tok_welcome_${u.id}`,
-          u.id,
-          nextBalance,
-          'WELCOME-100K',
-          'First-time sign-up welcome grant (100,000 free tokens)',
-          grantTs
-        );
-      }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
   }
 
   sqliteInstance = db;
@@ -1098,7 +1081,7 @@ export async function saveAuthChallenge(
 
 export async function getAuthChallenge(
   id: string,
-  kind: 'mfa' | 'reset'
+  kind: AuthChallengeKind
 ): Promise<AuthChallengeRecord | null> {
   const sb = getSupabaseClient();
   if (sb) {
@@ -1121,7 +1104,7 @@ export async function getAuthChallenge(
     const parsedMs = Date.parse(row.expires_at);
     return {
       id: row.id,
-      kind: row.kind as 'mfa' | 'reset',
+      kind: row.kind as AuthChallengeKind,
       userIdOrEmail: row.user_ref,
       secretCode: row.secret_code,
       expiresAt: Number.isFinite(parsedMs) ? parsedMs : 0,
@@ -1146,12 +1129,94 @@ export async function getAuthChallenge(
   if (!row) return null;
   return {
     id: row.id,
-    kind: row.kind as 'mfa' | 'reset',
+    kind: row.kind as AuthChallengeKind,
     userIdOrEmail: row.user_ref,
     secretCode: row.secret_code,
     expiresAt: row.expires_at,
     attempts: Number(row.attempts ?? 0),
   };
+}
+
+export async function getLatestAuthChallengeForRef(
+  userRef: string,
+  kind: AuthChallengeKind
+): Promise<AuthChallengeRecord | null> {
+  const sb = getSupabaseClient();
+  if (sb) {
+    const { data, error } = await sb
+      .from('auth_challenges')
+      .select('id, kind, user_ref, secret_code, expires_at, attempts')
+      .eq('user_ref', userRef)
+      .eq('kind', kind)
+      .order('expires_at', { ascending: false })
+      .limit(1);
+    if (error) throw toDbError(error);
+    const row = (Array.isArray(data) ? data[0] : null) as
+      | {
+          id: string;
+          kind: string;
+          user_ref: string;
+          secret_code: string;
+          expires_at: string;
+          attempts: number | string;
+        }
+      | null
+      | undefined;
+    if (!row) return null;
+    const parsedMs = Date.parse(row.expires_at);
+    return {
+      id: row.id,
+      kind: row.kind as AuthChallengeKind,
+      userIdOrEmail: row.user_ref,
+      secretCode: row.secret_code,
+      expiresAt: Number.isFinite(parsedMs) ? parsedMs : 0,
+      attempts: Number(row.attempts ?? 0),
+    };
+  }
+
+  const row = getSqliteDb()
+    .prepare(
+      'SELECT id, kind, user_ref, secret_code, expires_at, attempts FROM auth_challenges WHERE user_ref = ? AND kind = ? ORDER BY expires_at DESC LIMIT 1'
+    )
+    .get(userRef, kind) as
+    | {
+        id: string;
+        kind: string;
+        user_ref: string;
+        secret_code: string;
+        expires_at: number;
+        attempts: number;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    id: row.id,
+    kind: row.kind as AuthChallengeKind,
+    userIdOrEmail: row.user_ref,
+    secretCode: row.secret_code,
+    expiresAt: row.expires_at,
+    attempts: Number(row.attempts ?? 0),
+  };
+}
+
+export async function deleteAuthChallengesForRef(
+  userRef: string,
+  kind: AuthChallengeKind
+): Promise<void> {
+  const sb = getSupabaseClient();
+  if (sb) {
+    const { error } = await sb
+      .from('auth_challenges')
+      .delete()
+      .eq('user_ref', userRef)
+      .eq('kind', kind);
+    if (error) throw toDbError(error);
+    return;
+  }
+
+  getSqliteDb()
+    .prepare('DELETE FROM auth_challenges WHERE user_ref = ? AND kind = ?')
+    .run(userRef, kind);
 }
 
 export async function incrementAuthChallengeAttempts(id: string): Promise<number> {
@@ -2652,6 +2717,114 @@ export async function chargeResearchTokensInDb(params: {
       db.exec('ROLLBACK');
     } catch {
       // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+export async function claimWelcomeBonusInDb(params: {
+  userId: string;
+  amount: number;
+}): Promise<{
+  granted: boolean;
+  tokenBalance: number;
+  reason?: 'ALREADY_GRANTED' | 'EXEMPT' | 'NOT_FOUND';
+}> {
+  const boundedAmount = Math.max(1, Math.min(1_000_000, Math.round(params.amount)));
+  const sb = getSupabaseClient();
+  if (sb) {
+    const { data, error } = await sb.rpc('claim_welcome_bonus', {
+      p_user_id: params.userId,
+      p_amount: boundedAmount,
+    });
+    if (error) throw toDbError(error);
+    const row = (Array.isArray(data) ? data[0] : data) as
+      | {
+          granted: boolean;
+          token_balance: number | string;
+          reason: string | null;
+        }
+      | undefined;
+    if (!row) {
+      throw new DatabaseError('Welcome bonus function returned no result.');
+    }
+    const reason =
+      row.reason === 'ALREADY_GRANTED' ||
+      row.reason === 'EXEMPT' ||
+      row.reason === 'NOT_FOUND'
+        ? row.reason
+        : undefined;
+    return {
+      granted: Boolean(row.granted),
+      tokenBalance: Number(row.token_balance ?? 0),
+      ...(reason ? { reason } : {}),
+    };
+  }
+
+  const db = getSqliteDb();
+  const now = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  let committed = false;
+  try {
+    const row = db
+      .prepare(
+        'SELECT access_tier, token_balance, welcome_bonus_granted FROM users WHERE id = ?'
+      )
+      .get(params.userId) as
+      | {
+          access_tier: string;
+          token_balance: number;
+          welcome_bonus_granted: number;
+        }
+      | undefined;
+    if (!row) {
+      db.exec('ROLLBACK');
+      return { granted: false, tokenBalance: 0, reason: 'NOT_FOUND' };
+    }
+    if (row.access_tier === 'administrator') {
+      db.exec('COMMIT');
+      committed = true;
+      return { granted: false, tokenBalance: 0, reason: 'EXEMPT' };
+    }
+    const currentBalance = Number(row.token_balance ?? 0);
+    if (Number(row.welcome_bonus_granted ?? 0) !== 0) {
+      db.exec('COMMIT');
+      committed = true;
+      return {
+        granted: false,
+        tokenBalance: currentBalance,
+        reason: 'ALREADY_GRANTED',
+      };
+    }
+
+    const nextBalance = currentBalance + boundedAmount;
+    db.prepare(
+      'UPDATE users SET token_balance = ?, welcome_bonus_granted = 1 WHERE id = ?'
+    ).run(nextBalance, params.userId);
+    db.prepare(
+      `INSERT OR IGNORE INTO token_transactions (
+        id, user_id, kind, tokens_delta, balance_after,
+        amount_usd_cents, reference_id, description, created_at
+      ) VALUES (?, ?, 'welcome_grant', ?, ?, NULL, 'WELCOME-100K', ?, ?)`
+    ).run(
+      `tok_welcome_${params.userId}`,
+      params.userId,
+      boundedAmount,
+      nextBalance,
+      `Email-verified welcome grant (${boundedAmount.toLocaleString()} free tokens)`,
+      now
+    );
+
+    db.exec('COMMIT');
+    committed = true;
+    return { granted: true, tokenBalance: nextBalance };
+  } catch (err) {
+    if (!committed) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
     }
     throw err;
   }

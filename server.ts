@@ -49,6 +49,7 @@ import {
   loginWithCredentials,
   parseCookies,
   registerResearcherAccount,
+  requestEmailVerificationCode,
   requestPasswordReset,
   requireAdmin,
   requireAuth,
@@ -57,6 +58,7 @@ import {
   setSessionCookie,
   unlinkOrcidFromUser,
   updateUserProfile,
+  verifyEmailAndGrantWelcomeBonus,
   verifyMfaChallenge,
   type AuthenticatedRequest,
 } from './server/auth.ts';
@@ -88,9 +90,14 @@ import {
   getOryEndpoints,
   isOrySsoConfigured,
 } from './server/ory.ts';
-import { checkRateLimit, getClientIp } from './server/rateLimit.ts';
+import {
+  checkRateLimit,
+  getClientIp,
+  isTrustedProxyEnabled,
+} from './server/rateLimit.ts';
 import {
   MAX_DOCUMENT_RAW_TEXT_CHARS,
+  assertDatabaseReady,
   checkWorkspaceQuota,
   deleteUserDataset,
   deleteUserDocument,
@@ -197,7 +204,7 @@ export async function createApp(
     (isDeepSeekConfigured() ? 'active' : 'unconfigured');
   const isProd = process.env.NODE_ENV === 'production';
   const app = express();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', isTrustedProxyEnabled() ? 1 : false);
   app.disable('x-powered-by');
 
   app.use(
@@ -429,33 +436,9 @@ export async function createApp(
     asyncHandler(async (_req, res) => {
       const ready = await resolveSchemaReady();
       res.json({
+        ok: ready,
         status: ready ? 'operational' : 'degraded',
         timestamp: new Date().toISOString(),
-        geminiConfigured: isGeminiConfigured(),
-        deepseekConfigured: isDeepSeekConfigured(),
-        deepseekActive: deepseekStatus === 'active',
-        ...(!isProd
-          ? {
-              deepseekStatus,
-              deepseekKeyCount: getDeepSeekKeyCount(),
-            }
-          : {}),
-        aiPrimaryProvider:
-          deepseekStatus === 'active'
-            ? 'deepseek'
-            : isGeminiConfigured()
-              ? 'gemini'
-              : getActiveAiProvider(),
-        stripeConfigured: isStripeConfigured(),
-        stripeWebhookConfigured: isStripeWebhookConfigured(),
-        sessionSecretConfigured: isSessionSecretConfigured(),
-        emailConfigured: isEmailConfigured(),
-        orcidOauthConfigured: isOrcidOauthConfigured(),
-        institutionalSsoConfigured: isOrySsoConfigured(),
-        orySsoConfigured: isOrySsoConfigured(),
-        supabaseConfigured: isSupabaseConfigured(),
-        databaseMode: getDatabaseMode(),
-        schemaReady: ready,
       });
     })
   );
@@ -471,7 +454,10 @@ export async function createApp(
   app.post(
     '/api/auth/register',
     asyncHandler(async (req, res) => {
-      if (!(await enforceRateLimit(req, res, `reg:${getClientIp(req)}`, 20, 3600_000))) {
+      const regLimit = isProd ? 10 : 50;
+      if (
+        !(await enforceRateLimit(req, res, `reg:${getClientIp(req)}`, regLimit, 3600_000))
+      ) {
         return;
       }
       const body = (req.body || {}) as {
@@ -495,7 +481,15 @@ export async function createApp(
         return;
       }
       setSessionCookie(req, res, result.token, true);
-      res.json({ user: result.user, policy: await getPublicPolicySummary() });
+      res.json({
+        user: result.user,
+        policy: await getPublicPolicySummary(),
+        emailVerificationRequired: result.emailVerificationRequired,
+        verificationEmailSent: result.verificationEmailSent,
+        ...(result.verificationChallengeId
+          ? { verificationChallengeId: result.verificationChallengeId }
+          : {}),
+      });
     })
   );
 
@@ -571,6 +565,60 @@ export async function createApp(
       }
       setSessionCookie(req, res, result.token, body.rememberMe !== false);
       res.json({ user: result.user, policy: await getPublicPolicySummary() });
+    })
+  );
+
+  app.post(
+    '/api/auth/email/send-verification',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const userId = req.authUser!.id;
+      if (
+        !(await enforceRateLimit(req, res, `email_verify_send:${userId}`, 5, 900_000)) ||
+        !(await enforceRateLimit(
+          req,
+          res,
+          `email_verify_send_ip:${getClientIp(req)}`,
+          15,
+          900_000
+        ))
+      ) {
+        return;
+      }
+      const result = await requestEmailVerificationCode(userId);
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json(result);
+    })
+  );
+
+  app.post(
+    '/api/auth/email/verify',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res) => {
+      const userId = req.authUser!.id;
+      if (
+        !(await enforceRateLimit(req, res, `email_verify:${userId}`, 15, 900_000))
+      ) {
+        return;
+      }
+      const body = (req.body || {}) as { code?: unknown; challengeId?: unknown };
+      const result = await verifyEmailAndGrantWelcomeBonus({
+        userId,
+        code: typeof body.code === 'string' ? body.code : '',
+        challengeId:
+          typeof body.challengeId === 'string' ? body.challengeId : undefined,
+      });
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({
+        ...result,
+        policy: await getPublicPolicySummary(),
+      });
     })
   );
 
@@ -1036,8 +1084,10 @@ export async function createApp(
           oryAuthorizeUrl: oryEndpoints?.authorizeUrl,
           oryTokenUrl: oryEndpoints?.tokenUrl,
           oryCallbackUrl: `${getPublicAppOrigin()}${ORY_CALLBACK_PATH}`,
+          supabaseConfigured: isSupabaseConfigured(),
           databaseMode: getDatabaseMode(),
           schemaReady: await resolveSchemaReady(),
+          geminiConfigured: isGeminiConfigured(),
           aiPrimaryProvider: getActiveAiProvider(),
           deepseekConfigured: isDeepSeekConfigured(),
           deepseekKeyCount: getDeepSeekKeyCount(),
@@ -1166,6 +1216,7 @@ export async function createApp(
       }
       res.json({
         ...wallet,
+        welcomeBonusGranted: Boolean(req.authUser!.welcomeBonusGranted),
         pricing: {
           tokensPerPack: TOKENS_PER_PURCHASE_PACK,
           usdPerPack: USD_CENTS_PER_MILLION_TOKENS / 100,
@@ -2502,6 +2553,7 @@ Provide:
 
 async function startServer() {
   assertSessionSecretReady();
+  assertDatabaseReady();
   const [schema, deepseekCheck] = await Promise.all([
     verifyDatabaseSchema(),
     verifyDeepSeekKeys(),
@@ -2509,7 +2561,7 @@ async function startServer() {
   if (!schema.ready) {
     console.error(
       `[SILACIA] DATABASE SCHEMA CHECK FAILED — missing: ${schema.missing.join(', ')}. ` +
-        'Run supabase/migrations/20261218_security_hardening.sql in the Supabase SQL Editor. ' +
+        'Run the SQL migrations in supabase/migrations/ in the Supabase SQL Editor. ' +
         'Metered API routes will fail closed (503) until applied.'
     );
   }

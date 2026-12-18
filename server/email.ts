@@ -115,6 +115,40 @@ export async function sendMfaCodeEmail(params: {
   });
 }
 
+export async function sendEmailVerificationEmail(params: {
+  to: string;
+  fullName: string;
+  code: string;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const safeName = escapeHtml(params.fullName.trim() || 'Researcher');
+  const safeCode = escapeHtml(params.code);
+  return sendResendEmail({
+    to: params.to,
+    subject: 'Confirm your SILACIA email address',
+    text: [
+      `Hello ${params.fullName.trim() || 'Researcher'},`,
+      '',
+      `Your SILACIA 6-digit email confirmation code is: ${params.code}`,
+      '',
+      'Enter this code in your Token Wallet to confirm your email address and unlock your one-time 100,000-token welcome balance.',
+      'This code expires in 15 minutes and can only be used once.',
+      'If you did not create a SILACIA account, you can safely ignore this email.',
+      '',
+      '— SILACIA Security (https://silacia.co.za)',
+    ].join('\n'),
+    html: `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #101D32; max-width: 520px; margin: 0 auto; padding: 24px;">
+        <p style="font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #4776A8; font-weight: 600; margin: 0 0 12px;">SILACIA Identity</p>
+        <h1 style="font-size: 20px; margin: 0 0 12px;">Confirm your email address</h1>
+        <p style="font-size: 14px; line-height: 1.6; color: #334155;">Hello ${safeName},</p>
+        <p style="font-size: 14px; line-height: 1.6; color: #334155;">Enter the 6-digit code below inside your SILACIA Token Wallet to confirm your email and unlock your one-time 100,000-token welcome balance:</p>
+        <div style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 28px; letter-spacing: 0.3em; font-weight: 700; color: #101D32; background: #F5F6F8; padding: 16px 20px; border-radius: 8px; text-align: center; margin: 20px 0;">${safeCode}</div>
+        <p style="font-size: 12px; line-height: 1.6; color: #64748B;">This code expires in 15 minutes and can only be used once. If you did not create a SILACIA account, you can safely ignore this email.</p>
+      </div>
+    `.trim(),
+  });
+}
+
 export async function sendPasswordResetEmail(params: {
   to: string;
   fullName: string;

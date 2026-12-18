@@ -9,11 +9,14 @@ import type {
 } from '../src/types/research.ts';
 import {
   DEFAULT_DATA_RESIDENCY,
+  claimWelcomeBonusInDb,
   deleteAuthChallenge,
+  deleteAuthChallengesForRef,
   deleteInstitutionDirectory,
   deleteUserById,
   getAdminPolicy,
   getAuthChallenge,
+  getLatestAuthChallengeForRef,
   getUserByEmail,
   getUserById,
   getUserByOrcidId,
@@ -35,11 +38,11 @@ import {
 import {
   isDeliverableEmail,
   isEmailConfigured,
+  sendEmailVerificationEmail,
   sendMfaCodeEmail,
   sendPasswordResetEmail,
 } from './email.ts';
-import { isOrcidOauthConfigured } from './oauth.ts';
-import { getOrySdkOrigin, isOrySsoConfigured } from './ory.ts';
+import { isTrustedProxyRequest } from './rateLimit.ts';
 import { WELCOME_FREE_TOKENS } from './tokens.ts';
 
 let ephemeralDevSigningKey: string | null = null;
@@ -117,11 +120,13 @@ export function parseCookies(cookieHeader?: string): Record<string, string> {
 }
 
 export function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  if (!isTrustedProxyRequest(req)) return false;
   const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
     .split(',')[0]
     .trim()
     .toLowerCase();
-  return req.secure || forwardedProto === 'https';
+  return forwardedProto === 'https';
 }
 
 export function setSessionCookie(
@@ -162,26 +167,86 @@ export function clearSessionCookie(req: Request, res: Response): void {
   }
 }
 
-export function hasTrustedCsrfOrigin(req: Request): boolean {
-  if (req.headers['x-requested-with'] === 'SILACIA-App') {
-    return true;
-  }
-  const host = (
-    (req.headers['x-forwarded-host'] as string | undefined) ||
-    req.headers.host ||
-    ''
-  )
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  const originHeader = req.headers.origin || req.headers.referer;
-  if (!originHeader || !host) return false;
+function parseConfiguredOrigin(raw: string): URL | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'MY_APP_URL') return null;
   try {
-    const parsed = new URL(originHeader);
-    return parsed.host.toLowerCase() === host;
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      parsed.hostname &&
+      !parsed.username &&
+      !parsed.password
+    ) {
+      return parsed;
+    }
   } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
+
+export function getTrustedAppOrigins(): Set<string> {
+  const origins = new Set<string>();
+  const publicUrl = parseConfiguredOrigin(process.env.PUBLIC_APP_URL || '');
+  const appUrl = parseConfiguredOrigin(process.env.APP_URL || '');
+
+  if (publicUrl) {
+    origins.add(publicUrl.origin.toLowerCase());
+  } else {
+    origins.add('https://silacia.co.za');
+    origins.add('https://www.silacia.co.za');
+  }
+
+  if (appUrl) {
+    origins.add(appUrl.origin.toLowerCase());
+    if (appUrl.hostname.toLowerCase().startsWith('ais-dev-')) {
+      const pairedHost = appUrl.host.toLowerCase().replace(/^ais-dev-/, 'ais-pre-');
+      origins.add(`https://${pairedHost}`);
+    }
+  }
+
+  const extra = (process.env.ALLOWED_ORIGINS || '').split(',');
+  for (const entry of extra) {
+    const parsed = parseConfiguredOrigin(entry);
+    if (parsed) origins.add(parsed.origin.toLowerCase());
+  }
+
+  return origins;
+}
+
+export function hasTrustedCsrfOrigin(req: Request): boolean {
+  const originHeader =
+    (typeof req.headers.origin === 'string' && req.headers.origin.trim()) ||
+    (typeof req.headers.referer === 'string' && req.headers.referer.trim()) ||
+    '';
+
+  if (originHeader) {
+    let parsed: URL;
+    try {
+      parsed = new URL(originHeader);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return false;
+    }
+    const candidateOrigin = parsed.origin.toLowerCase();
+    if (getTrustedAppOrigins().has(candidateOrigin)) {
+      return true;
+    }
+    if (
+      process.env.NODE_ENV !== 'production' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
     return false;
   }
+
+  // Same-origin GET requests may omit Origin/Referer; browsers cannot send a
+  // custom header cross-origin without explicit CORS permission.
+  return req.headers['x-requested-with'] === 'SILACIA-App';
 }
 
 export async function resolveSessionFromCookie(req: Request): Promise<{
@@ -391,21 +456,86 @@ export async function getPublicPolicySummary() {
 }
 
 export async function getAuthGatewayStatus() {
-  const [policy, institutionDirectories] = await Promise.all([
-    getAdminPolicy(),
-    listInstitutionDirectories(),
-  ]);
-  const oryConfigured = isOrySsoConfigured();
   return {
-    allowSelfRegistration: policy.allowSelfRegistration,
-    requireInstitutionalMfa: policy.requireInstitutionalMfa,
-    enforceOrcidForPublish: policy.enforceOrcidForPublish,
-    emailConfigured: isEmailConfigured(),
-    orcidOauthConfigured: isOrcidOauthConfigured(),
-    institutionalSsoConfigured: oryConfigured,
-    oryAuthorizeOrigin: oryConfigured ? getOrySdkOrigin() : null,
-    institutionDirectories,
+    ok: true,
+    status: 'operational',
   };
+}
+
+const EMAIL_VERIFY_TTL_MS = 1000 * 60 * 15; // 15 minutes
+
+function getDbErrorCode(err: unknown): string {
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    typeof (err as { code?: unknown }).code === 'string'
+  ) {
+    return (err as { code: string }).code;
+  }
+  return '';
+}
+
+async function createAndSendEmailVerification(profile: {
+  id: string;
+  email: string;
+  fullName: string;
+}): Promise<
+  | { ok: true; challengeId: string }
+  | { ok: false; status: number; error: string }
+> {
+  if (!isDeliverableEmail(profile.email)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Your account does not have a deliverable email address to verify.',
+    };
+  }
+  if (!isEmailConfigured()) {
+    return {
+      ok: false,
+      status: 503,
+      error:
+        'Email delivery is not configured yet. Please contact your administrator.',
+    };
+  }
+
+  const challengeId = `emv_${crypto.randomBytes(16).toString('hex')}`;
+  const code = String(crypto.randomInt(100000, 1000000));
+  try {
+    await deleteAuthChallengesForRef(profile.id, 'email_verify');
+    await saveAuthChallenge({
+      id: challengeId,
+      kind: 'email_verify',
+      userIdOrEmail: profile.id,
+      secretCode: sha256Hex(code),
+      expiresAt: Date.now() + EMAIL_VERIFY_TTL_MS,
+      attempts: 0,
+    });
+  } catch (err) {
+    const codeStr = getDbErrorCode(err);
+    if (codeStr === '23514' || codeStr === '42P01') {
+      return {
+        ok: false,
+        status: 503,
+        error:
+          'Email verification is temporarily unavailable while the latest database migration is pending.',
+      };
+    }
+    throw err;
+  }
+
+  const sent = await sendEmailVerificationEmail({
+    to: profile.email,
+    fullName: profile.fullName,
+    code,
+  });
+  if (!sent.ok) {
+    await deleteAuthChallenge(challengeId).catch(() => {});
+    return { ok: false, status: 502, error: sent.error };
+  }
+
+  return { ok: true, challengeId };
 }
 
 export async function registerResearcherAccount(input: {
@@ -417,7 +547,14 @@ export async function registerResearcherAccount(input: {
   role: ResearchRoleOption;
   accessTier?: AuthAccessTier;
 }): Promise<
-  { token: string; user: UserProfile } | { error: string; status: number }
+  | {
+      token: string;
+      user: UserProfile;
+      emailVerificationRequired: boolean;
+      verificationEmailSent: boolean;
+      verificationChallengeId?: string;
+    }
+  | { error: string; status: number }
 > {
   const policy = await getAdminPolicy();
   if (!policy.allowSelfRegistration) {
@@ -448,16 +585,6 @@ export async function registerResearcherAccount(input: {
       : input.role
     : 'Academic researcher';
 
-  // Institutional tier is granted strictly from accredited directory domains or by an administrator.
-  const domain = email.split('@')[1] || '';
-  const directories = await listInstitutionDirectories();
-  const matchedDirectory = directories.find(
-    (d) => d.domain.toLowerCase() === domain
-  );
-  const safeTier: AuthAccessTier = matchedDirectory
-    ? 'institutional'
-    : 'individual';
-
   const { salt, hash } = hashPassword(input.password);
   const now = new Date().toISOString();
 
@@ -468,23 +595,23 @@ export async function registerResearcherAccount(input: {
     };
   }
 
+  // Start with 0 tokens and individual tier until the email address is confirmed.
+  // Both the 100,000-token welcome grant and accredited directory upgrade happen
+  // strictly inside verifyEmailAndGrantWelcomeBonus after the 6-digit code matches.
   const profile: UserProfile = {
     id: `usr_${crypto.randomBytes(8).toString('hex')}`,
     fullName: input.fullName.trim(),
     email,
-    country: input.country.trim() || matchedDirectory?.country || 'South Africa',
-    organisation:
-      input.organisation.trim() ||
-      matchedDirectory?.name ||
-      'Independent Research',
+    country: input.country.trim() || 'South Africa',
+    organisation: input.organisation.trim() || 'Independent Research',
     role: safeRole,
-    accessTier: safeTier,
+    accessTier: 'individual',
     interests: [],
     mfaEnabled: false,
     onboardingCompleted: false,
     ssoProvider: 'credentials',
-    tokenBalance: WELCOME_FREE_TOKENS,
-    welcomeBonusGranted: true,
+    tokenBalance: 0,
+    welcomeBonusGranted: false,
     createdAt: now,
     lastLoginAt: now,
   };
@@ -506,24 +633,182 @@ export async function registerResearcherAccount(input: {
     throw err;
   }
 
+  let verificationEmailSent = false;
+  let verificationChallengeId: string | undefined;
+  if (isEmailConfigured() && isDeliverableEmail(email)) {
+    try {
+      const sent = await createAndSendEmailVerification(profile);
+      if (sent.ok) {
+        verificationEmailSent = true;
+        verificationChallengeId = sent.challengeId;
+      }
+    } catch {
+      // Registration still succeeds with 0 tokens; user can retry from Token Wallet.
+    }
+  }
+
+  return {
+    ...issueSessionForUser(profile, 1),
+    emailVerificationRequired: true,
+    verificationEmailSent,
+    ...(verificationChallengeId ? { verificationChallengeId } : {}),
+  };
+}
+
+export async function requestEmailVerificationCode(userId: string): Promise<
+  | { sent: true; challengeId: string; email: string }
+  | { alreadyVerified: true; message: string }
+  | { error: string; status: number }
+> {
+  const stored = await getUserById(userId);
+  if (!stored) {
+    return { error: 'Account not found.', status: 404 };
+  }
+  if (stored.profile.accessTier === 'administrator') {
+    return {
+      alreadyVerified: true,
+      message: 'Administrator accounts do not require welcome-grant verification.',
+    };
+  }
+  if (stored.profile.welcomeBonusGranted) {
+    return {
+      alreadyVerified: true,
+      message: 'Your email is already confirmed and your welcome grant has been credited.',
+    };
+  }
+
+  const sent = await createAndSendEmailVerification(stored.profile);
+  if (!sent.ok) {
+    return { error: sent.error, status: sent.status };
+  }
+  return {
+    sent: true,
+    challengeId: sent.challengeId,
+    email: stored.profile.email,
+  };
+}
+
+export async function verifyEmailAndGrantWelcomeBonus(input: {
+  userId: string;
+  code: string;
+  challengeId?: string;
+}): Promise<
+  | {
+      user: UserProfile;
+      granted: boolean;
+      alreadyGranted: boolean;
+      tokenBalance: number;
+    }
+  | { error: string; status: number }
+> {
+  const code = input.code.trim();
+  const challengeId = (input.challengeId || '').trim();
+  if (!/^\d{6}$/.test(code)) {
+    return { error: 'Enter a valid 6-digit confirmation code.', status: 400 };
+  }
+
+  const stored = await getUserById(input.userId);
+  if (!stored) {
+    return { error: 'Account not found.', status: 404 };
+  }
+  if (
+    stored.profile.welcomeBonusGranted ||
+    stored.profile.accessTier === 'administrator'
+  ) {
+    return {
+      user: stored.profile,
+      granted: false,
+      alreadyGranted: true,
+      tokenBalance: stored.profile.tokenBalance,
+    };
+  }
+
+  const challenge = challengeId
+    ? await getAuthChallenge(challengeId, 'email_verify')
+    : await getLatestAuthChallengeForRef(input.userId, 'email_verify');
+
+  if (
+    !challenge ||
+    challenge.userIdOrEmail !== input.userId ||
+    Date.now() > challenge.expiresAt
+  ) {
+    if (challenge && challenge.userIdOrEmail === input.userId) {
+      await deleteAuthChallenge(challenge.id);
+    }
+    return {
+      error: 'Confirmation code expired or not found. Request a new code.',
+      status: 401,
+    };
+  }
+
+  if ((challenge.attempts ?? 0) >= MAX_MFA_ATTEMPTS) {
+    await deleteAuthChallenge(challenge.id);
+    return {
+      error: 'Too many failed confirmation attempts. Request a new code.',
+      status: 401,
+    };
+  }
+
+  if (!timingSafeStringEqual(sha256Hex(code), challenge.secretCode)) {
+    const attempts = await incrementAuthChallengeAttempts(challenge.id);
+    if (attempts >= MAX_MFA_ATTEMPTS) {
+      await deleteAuthChallenge(challenge.id);
+      return {
+        error: 'Too many failed confirmation attempts. Request a new code.',
+        status: 401,
+      };
+    }
+    return { error: 'Invalid 6-digit confirmation code.', status: 401 };
+  }
+
+  let claimed: { granted: boolean; tokenBalance: number; reason?: string };
   try {
-    await insertTokenTransactionRow({
-      id: `tok_welcome_${profile.id}`,
-      userId: profile.id,
-      kind: 'welcome_grant',
-      tokensDelta: WELCOME_FREE_TOKENS,
-      balanceAfter: WELCOME_FREE_TOKENS,
-      amountUsdCents: null,
-      referenceId: 'WELCOME-100K',
-      description: 'First-time sign-up welcome grant (100,000 free tokens)',
-      createdAt: now,
+    claimed = await claimWelcomeBonusInDb({
+      userId: input.userId,
+      amount: WELCOME_FREE_TOKENS,
     });
   } catch (err) {
-    await deleteUserById(profile.id).catch(() => {});
+    if (getDbErrorCode(err) === 'PGRST202') {
+      return {
+        error:
+          'Email verification is temporarily unavailable while the latest database migration is pending.',
+        status: 503,
+      };
+    }
     throw err;
   }
 
-  return issueSessionForUser(profile, 1);
+  await deleteAuthChallengesForRef(input.userId, 'email_verify').catch(() => {});
+
+  const refreshed = (await getUserById(input.userId)) || stored;
+  const emailDomain = refreshed.profile.email.split('@')[1] || '';
+  if (emailDomain && refreshed.profile.accessTier === 'individual') {
+    const directories = await listInstitutionDirectories();
+    const matchedDirectory = directories.find(
+      (d) => d.domain.toLowerCase() === emailDomain.toLowerCase()
+    );
+    if (matchedDirectory) {
+      refreshed.profile.accessTier = 'institutional';
+      if (
+        !refreshed.profile.organisation ||
+        refreshed.profile.organisation === 'Independent Research'
+      ) {
+        refreshed.profile.organisation = matchedDirectory.name;
+      }
+      if (!refreshed.profile.country) {
+        refreshed.profile.country = matchedDirectory.country;
+      }
+      await updateUserRecord(refreshed);
+    }
+  }
+
+  const finalUser = (await getUserById(input.userId))?.profile || refreshed.profile;
+  return {
+    user: finalUser,
+    granted: claimed.granted,
+    alreadyGranted: claimed.reason === 'ALREADY_GRANTED',
+    tokenBalance: finalUser.tokenBalance,
+  };
 }
 
 export async function loginWithCredentials(input: {
@@ -567,7 +852,11 @@ export async function loginWithCredentials(input: {
     (d) => d.domain.toLowerCase() === emailDomain
   );
 
-  if (matchedDirectory && stored.profile.accessTier === 'individual') {
+  if (
+    matchedDirectory &&
+    stored.profile.accessTier === 'individual' &&
+    stored.profile.welcomeBonusGranted
+  ) {
     stored.profile.accessTier = 'institutional';
     if (
       !stored.profile.organisation ||
@@ -997,8 +1286,8 @@ export async function completeVerifiedOryLogin(input: {
     mfaEnabled: false,
     onboardingCompleted: false,
     ssoProvider: matchedDirectory ? 'institutional_sso' : 'ory',
-    tokenBalance: WELCOME_FREE_TOKENS,
-    welcomeBonusGranted: true,
+    tokenBalance: hasVerifiedEmail ? WELCOME_FREE_TOKENS : 0,
+    welcomeBonusGranted: hasVerifiedEmail,
     createdAt: now,
     lastLoginAt: now,
   };
@@ -1034,21 +1323,23 @@ export async function completeVerifiedOryLogin(input: {
     throw err;
   }
 
-  try {
-    await insertTokenTransactionRow({
-      id: `tok_welcome_${targetProfile.id}`,
-      userId: targetProfile.id,
-      kind: 'welcome_grant',
-      tokensDelta: WELCOME_FREE_TOKENS,
-      balanceAfter: WELCOME_FREE_TOKENS,
-      amountUsdCents: null,
-      referenceId: 'WELCOME-100K',
-      description: 'First-time sign-up welcome grant (100,000 free tokens)',
-      createdAt: now,
-    });
-  } catch (err) {
-    await deleteUserById(targetProfile.id).catch(() => {});
-    throw err;
+  if (hasVerifiedEmail) {
+    try {
+      await insertTokenTransactionRow({
+        id: `tok_welcome_${targetProfile.id}`,
+        userId: targetProfile.id,
+        kind: 'welcome_grant',
+        tokensDelta: WELCOME_FREE_TOKENS,
+        balanceAfter: WELCOME_FREE_TOKENS,
+        amountUsdCents: null,
+        referenceId: 'WELCOME-100K',
+        description: 'SSO-verified welcome grant (100,000 free tokens)',
+        createdAt: now,
+      });
+    } catch (err) {
+      await deleteUserById(targetProfile.id).catch(() => {});
+      throw err;
+    }
   }
 
   return issueSessionForUser(targetProfile, 1);
