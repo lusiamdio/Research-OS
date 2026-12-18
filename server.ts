@@ -168,12 +168,15 @@ function sendOAuthPopupHtml(
 export interface CreateAppOptions {
   includeFrontend?: boolean;
   schemaReady?: boolean;
+  recheckSchema?: () => Promise<{ ready: boolean; missing: string[] }>;
 }
 
 export async function createApp(
   options: CreateAppOptions = {}
 ): Promise<express.Express> {
-  const schemaReady = options.schemaReady ?? true;
+  let schemaReady = options.schemaReady ?? true;
+  let lastSchemaCheckAt = 0;
+  let inFlightSchemaCheck: Promise<boolean> | null = null;
   const isProd = process.env.NODE_ENV === 'production';
   const app = express();
   app.set('trust proxy', 1);
@@ -343,6 +346,45 @@ export async function createApp(
   app.use('/api/workspace/datasets', express.json({ limit: '2mb' }));
   app.use(express.json({ limit: '1mb' }));
 
+  const resolveSchemaReady = async (): Promise<boolean> => {
+    if (schemaReady) return true;
+    const checker = options.recheckSchema;
+    if (!checker) return false;
+    const now = Date.now();
+    if (now - lastSchemaCheckAt < 5_000) {
+      return inFlightSchemaCheck ? inFlightSchemaCheck : false;
+    }
+    if (!inFlightSchemaCheck) {
+      lastSchemaCheckAt = now;
+      inFlightSchemaCheck = checker()
+        .then((result) => {
+          if (result.ready) {
+            schemaReady = true;
+            console.log(
+              '[SILACIA] Database schema verified — metered API routes enabled.'
+            );
+          }
+          return schemaReady;
+        })
+        .catch(() => false)
+        .finally(() => {
+          inFlightSchemaCheck = null;
+        });
+    }
+    return inFlightSchemaCheck;
+  };
+
+  const ensureSchemaReady = async (res: express.Response): Promise<boolean> => {
+    if (!(await resolveSchemaReady())) {
+      res.status(503).json({
+        error:
+          'Database schema setup is incomplete. Run the latest database migration before using this feature.',
+      });
+      return false;
+    }
+    return true;
+  };
+
   const enforceRateLimit = async (
     _req: express.Request,
     res: express.Response,
@@ -350,6 +392,9 @@ export async function createApp(
     limit: number,
     windowMs: number
   ): Promise<boolean> => {
+    if (!(await ensureSchemaReady(res))) {
+      return false;
+    }
     const result = await checkRateLimit({ key: bucket, limit, windowMs });
     if (!result.allowed) {
       res.setHeader('Retry-After', String(result.retryAfterSec));
@@ -361,37 +406,30 @@ export async function createApp(
     return true;
   };
 
-  const ensureSchemaReady = (res: express.Response): boolean => {
-    if (!schemaReady) {
-      res.status(503).json({
-        error:
-          'Database schema setup is incomplete. Run the latest migration before using metered features.',
+  app.get(
+    '/api/health',
+    asyncHandler(async (_req, res) => {
+      const ready = await resolveSchemaReady();
+      res.json({
+        status: ready ? 'operational' : 'degraded',
+        timestamp: new Date().toISOString(),
+        geminiConfigured: Boolean(
+          process.env.GEMINI_API_KEY &&
+            process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+        ),
+        stripeConfigured: isStripeConfigured(),
+        stripeWebhookConfigured: isStripeWebhookConfigured(),
+        sessionSecretConfigured: isSessionSecretConfigured(),
+        emailConfigured: isEmailConfigured(),
+        orcidOauthConfigured: isOrcidOauthConfigured(),
+        institutionalSsoConfigured: isOrySsoConfigured(),
+        orySsoConfigured: isOrySsoConfigured(),
+        supabaseConfigured: isSupabaseConfigured(),
+        databaseMode: getDatabaseMode(),
+        schemaReady: ready,
       });
-      return false;
-    }
-    return true;
-  };
-
-  app.get('/api/health', (_req, res) => {
-    res.json({
-      status: schemaReady ? 'operational' : 'degraded',
-      timestamp: new Date().toISOString(),
-      geminiConfigured: Boolean(
-        process.env.GEMINI_API_KEY &&
-          process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
-      ),
-      stripeConfigured: isStripeConfigured(),
-      stripeWebhookConfigured: isStripeWebhookConfigured(),
-      sessionSecretConfigured: isSessionSecretConfigured(),
-      emailConfigured: isEmailConfigured(),
-      orcidOauthConfigured: isOrcidOauthConfigured(),
-      institutionalSsoConfigured: isOrySsoConfigured(),
-      orySsoConfigured: isOrySsoConfigured(),
-      supabaseConfigured: isSupabaseConfigured(),
-      databaseMode: getDatabaseMode(),
-      schemaReady,
-    });
-  });
+    })
+  );
 
   // --- Research Intelligence Gateway & RBAC Endpoints ---
   app.get(
@@ -970,7 +1008,7 @@ export async function createApp(
           oryTokenUrl: oryEndpoints?.tokenUrl,
           oryCallbackUrl: `${getPublicAppOrigin()}${ORY_CALLBACK_PATH}`,
           databaseMode: getDatabaseMode(),
-          schemaReady,
+          schemaReady: await resolveSchemaReady(),
         },
       });
     })
@@ -1576,7 +1614,7 @@ export async function createApp(
         const refId = `disc_${crypto.randomBytes(6).toString('hex')}`;
 
         if (mayUseAi) {
-          if (!ensureSchemaReady(res)) return;
+          if (!(await ensureSchemaReady(res))) return;
           const reservation = await reserveEndpointTokens({
             userId: user.id,
             accessTier: user.accessTier,
@@ -1665,7 +1703,7 @@ export async function createApp(
       if (!(await enforceRateLimit(req, res, `gaps:${user.id}`, 20, 900_000))) {
         return;
       }
-      if (!ensureSchemaReady(res)) return;
+      if (!(await ensureSchemaReady(res))) return;
       let reservationId: string | null = null;
       let settled = false;
       try {
@@ -1782,7 +1820,7 @@ export async function createApp(
         }
         const refId = `obs_${country.iso3}_${crypto.randomBytes(4).toString('hex')}`;
         if (includeBrief) {
-          if (!ensureSchemaReady(res)) return;
+          if (!(await ensureSchemaReady(res))) return;
           const reservation = await reserveEndpointTokens({
             userId: user.id,
             accessTier: user.accessTier,
@@ -1948,7 +1986,7 @@ export async function createApp(
           mimeType === 'application/pdf';
 
         if (needsPdfAi) {
-          if (!ensureSchemaReady(res)) return;
+          if (!(await ensureSchemaReady(res))) return;
           const reservation = await reserveEndpointTokens({
             userId: user.id,
             accessTier: user.accessTier,
@@ -2087,7 +2125,7 @@ export async function createApp(
       if (!(await enforceRateLimit(req, res, `research:${userId}`, 15, 900_000))) {
         return;
       }
-      if (!ensureSchemaReady(res)) return;
+      if (!(await ensureSchemaReady(res))) return;
 
       const {
         id,
@@ -2279,7 +2317,7 @@ export async function createApp(
       if (!(await enforceRateLimit(req, res, `datalab:${user.id}`, 20, 900_000))) {
         return;
       }
-      if (!ensureSchemaReady(res)) return;
+      if (!(await ensureSchemaReady(res))) return;
       let reservationId: string | null = null;
       let settled = false;
       try {
@@ -2436,22 +2474,18 @@ async function startServer() {
   assertSessionSecretReady();
   const schema = await verifyDatabaseSchema();
   if (!schema.ready) {
-    console.error('====================================================================');
-    console.error('[SILACIA] DATABASE SCHEMA CHECK FAILED — missing required objects:');
-    for (const item of schema.missing) {
-      console.error(`  - ${item}`);
-    }
     console.error(
-      'Run supabase/migrations/20261218_security_hardening.sql in the Supabase SQL Editor.'
+      `[SILACIA] DATABASE SCHEMA CHECK FAILED — missing: ${schema.missing.join(', ')}. ` +
+        'Run supabase/migrations/20261218_security_hardening.sql in the Supabase SQL Editor. ' +
+        'Metered API routes will fail closed (503) until applied.'
     );
-    console.error('Metered API routes will fail closed (503) until applied.');
-    console.error('====================================================================');
   }
 
   const PORT = Number(process.env.PORT || 3000);
   const app = await createApp({
     includeFrontend: true,
     schemaReady: schema.ready,
+    recheckSchema: verifyDatabaseSchema,
   });
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SILACIA listening on http://localhost:${PORT}`);
