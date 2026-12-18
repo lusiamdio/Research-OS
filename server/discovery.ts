@@ -1,6 +1,6 @@
 import { Type, ThinkingLevel } from '@google/genai';
 import type { ResearchSource } from '../src/types/research.ts';
-import { getGeminiClient, withRetry } from './gemini.ts';
+import { generateAiText, getGeminiClient, withRetry } from './gemini.ts';
 
 const AFRICAN_COUNTRY_CODES = new Set([
   'DZ', 'AO', 'BJ', 'BW', 'BF', 'BI', 'CV', 'CM', 'CF', 'TD', 'KM', 'CG', 'CD',
@@ -462,7 +462,6 @@ export async function translateMultilingualBatch(
   if (nonEnglish.length === 0) return sources;
 
   try {
-    const ai = getGeminiClient();
     const payload = nonEnglish.slice(0, 10).map((s, idx) => ({
       idx,
       language: s.language,
@@ -471,28 +470,22 @@ export async function translateMultilingualBatch(
     }));
 
     onModelCall?.();
-    const resp = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Translate the following non-English academic paper titles and abstracts accurately into English for cross-language research synthesis. Preserve technical terminology.\n${JSON.stringify(payload)}`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                idx: { type: Type.INTEGER },
-                translatedTitle: { type: Type.STRING },
-                translatedAbstract: { type: Type.STRING },
-              },
-              required: ['idx', 'translatedTitle', 'translatedAbstract'],
-            },
+    const resp = await generateAiText({
+      prompt: `Translate the following non-English academic paper titles and abstracts accurately into English for cross-language research synthesis. Preserve technical terminology.\n${JSON.stringify(payload)}`,
+      thinkingLevel: ThinkingLevel.LOW,
+      jsonSchema: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            idx: { type: Type.INTEGER },
+            translatedTitle: { type: Type.STRING },
+            translatedAbstract: { type: Type.STRING },
           },
+          required: ['idx', 'translatedTitle', 'translatedAbstract'],
         },
-      })
-    );
+      },
+    });
 
     const translations = JSON.parse(resp.text || '[]') as Array<{
       idx: number;
@@ -537,26 +530,19 @@ export async function generateMultilingualQueries(
 ): Promise<Record<string, string>> {
   if (languages.length === 0) return {};
   try {
-    const ai = getGeminiClient();
     onModelCall?.();
-    const resp = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Translate this research search query into concise academic search keywords (3-6 words each, no boolean operators) for OpenAlex search in the requested languages (${languages.join(', ')}): "${query}"`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              fr: { type: Type.STRING },
-              pt: { type: Type.STRING },
-              ar: { type: Type.STRING },
-            },
-          },
+    const resp = await generateAiText({
+      prompt: `Translate this research search query into concise academic search keywords (3-6 words each, no boolean operators) for OpenAlex search in the requested languages (${languages.join(', ')}): "${query}"`,
+      thinkingLevel: ThinkingLevel.LOW,
+      jsonSchema: {
+        type: Type.OBJECT,
+        properties: {
+          fr: { type: Type.STRING },
+          pt: { type: Type.STRING },
+          ar: { type: Type.STRING },
         },
-      })
-    );
+      },
+    });
     return JSON.parse(resp.text || '{}') as Record<string, string>;
   } catch {
     return {};

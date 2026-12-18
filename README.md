@@ -15,14 +15,15 @@ Configure these in your deployment secrets manager (or a local `.env` file that 
 | Variable | Required in prod | Purpose |
 | --- | --- | --- |
 | `SESSION_SECRET` | **Yes** (`>= 32` chars) | HMAC-SHA256 signing key for `silacia_session` HttpOnly cookies. Production startup refuses to run if missing or shorter than 32 characters. |
-| `GEMINI_API_KEY` | **Yes** | Server-side Google Gemini API key. |
+| `GEMINI_API_KEY` | **Yes** (or fallback) | Server-side Google Gemini API key (web search grounding, PDF extraction, and automatic fallback). |
+| `DEEPSEEK_API_KEY` | Optional | Server-side DeepSeek API key (primary model for text research, synthesis, and Data Lab; supports multiple keys via `DEEPSEEK_API_KEYS` or `DEEPSEEK_API_KEY_1`, `DEEPSEEK_API_KEY_2`, etc.). |
 | `SUPABASE_URL` | **Yes** | Supabase project URL. |
 | `SUPABASE_SERVICE_ROLE_KEY` | **Yes** | Supabase service-role key (server-side only; RLS denies `anon`/`authenticated`). |
 | `APP_URL` | Recommended | Canonical public origin (e.g. `https://silacia.co.za`) used for Stripe return URLs, email links, and OAuth redirect URIs. |
 | `RESEND_API_KEY` | For MFA & resets | Resend API key for 6-digit MFA codes, password recovery emails, and admin delivery tests. |
 | `EMAIL_FROM` | Recommended | Verified sender address in Resend (e.g. `SILACIA <noreply@silacia.co.za>`). |
 | `STRIPE_SECRET_KEY` | For top-ups | Stripe secret key for token Checkout sessions. |
-| `STRIPE_WEBHOOK_SECRET` | For top-ups | Stripe webhook signing secret for `POST /api/tokens/webhook`. |
+| `STRIPE_WEBHOOK_SECRET` | For top-ups | Stripe webhook signing secret for `POST /api/stripe/webhook`. |
 | `ORCID_CLIENT_ID` / `ORCID_CLIENT_SECRET` | Optional | ORCID OAuth 2.0 credentials for verified scholar sign-in and account linking. |
 | `ORY_SDK_URL` / `ORY_CLIENT_ID` / `ORY_CLIENT_SECRET` | Optional | Ory Network OIDC/SAML 2.0 credentials for institutional single sign-on. |
 

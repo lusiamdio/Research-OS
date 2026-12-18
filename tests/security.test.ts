@@ -23,8 +23,17 @@ delete process.env.RESEND_API_KEY;
 delete process.env.GEMINI_API_KEY;
 delete process.env.ORCID_CLIENT_ID;
 delete process.env.ORCID_CLIENT_SECRET;
+for (const k of Object.keys(process.env)) {
+  if (/^DEEP_?SEEK/i.test(k)) delete process.env[k];
+}
 
 const { createApp } = await import('../server.ts');
+const {
+  callDeepSeekChat,
+  getDeepSeekApiKeys,
+  getDeepSeekBaseUrl,
+  resetDeepSeekCooldownsForTests,
+} = await import('../server/deepseek.ts');
 const {
   SESSION_COOKIE_NAME,
   adminUpdatePolicy,
@@ -1020,5 +1029,109 @@ describe('SILACIA security & metering regression suite', () => {
       body: JSON.stringify({ email: 'a@uct.ac.za' }),
     });
     assert.equal(ssoRes.status, 404);
+  });
+
+  it('DeepSeek: loads multi-key secrets safely, validates base URL, wraps array schemas, and fails over across keys', async () => {
+    const keys = getDeepSeekApiKeys({
+      DEEPSEEK_API_KEY: 'sk-test-primary-key-111111',
+      DEEPSEEK_API_KEYS: 'sk-test-second-key-222222, MY_PLACEHOLDER_KEY, short',
+      DEEPSEEK_API_KEY_3: 'sk-test-third-key-333333',
+      DEEPSEEK_BASE_URL: 'https://api.deepseek.com',
+      DEEPSEEK_MODEL: 'deepseek-chat',
+      DEEPSEEK_KEY_ID: 'not-a-secret-key-identifier-1234',
+      DEEPSEEK_USE_REASONER: 'true',
+      OTHER_API_KEY: 'sk-unrelated-key-99999999',
+    });
+    assert.deepEqual(keys, [
+      'sk-test-primary-key-111111',
+      'sk-test-second-key-222222',
+      'sk-test-third-key-333333',
+    ]);
+
+    assert.equal(
+      getDeepSeekBaseUrl({ DEEPSEEK_BASE_URL: 'http://api.deepseek.com' }),
+      'https://api.deepseek.com'
+    );
+    assert.equal(
+      getDeepSeekBaseUrl({ DEEPSEEK_BASE_URL: 'https://169.254.169.254/latest' }),
+      'https://api.deepseek.com'
+    );
+    assert.equal(
+      getDeepSeekBaseUrl({ DEEPSEEK_BASE_URL: 'https://localhost:8080' }),
+      'https://api.deepseek.com'
+    );
+    assert.equal(
+      getDeepSeekBaseUrl({ DEEPSEEK_BASE_URL: 'https://user:pass@proxy.example.com' }),
+      'https://api.deepseek.com'
+    );
+    assert.equal(
+      getDeepSeekBaseUrl({ DEEPSEEK_BASE_URL: 'https://proxy.example.com/v1/' }),
+      'https://proxy.example.com/v1'
+    );
+
+    const prevFetch = globalThis.fetch;
+    resetDeepSeekCooldownsForTests();
+    process.env.DEEPSEEK_API_KEY = 'sk-mock-alpha-1111111111';
+    process.env.DEEPSEEK_API_KEY_2 = 'sk-mock-bravo-2222222222';
+    const seenAuth: string[] = [];
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
+    let sentSchemaHasItems = false;
+    try {
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string> | undefined;
+        const auth = headers?.Authorization || '';
+        seenAuth.push(auth);
+        seenRedirects.push(init?.redirect);
+        if (typeof init?.body === 'string') {
+          const payload = JSON.parse(init.body) as {
+            messages?: Array<{ content?: string }>;
+            response_format?: { type?: string };
+          };
+          if (
+            payload.messages?.[0]?.content?.includes('"items"') &&
+            payload.response_format?.type === 'json_object'
+          ) {
+            sentSchemaHasItems = true;
+          }
+        }
+        if (auth.includes('alpha')) {
+          return new Response(JSON.stringify({ error: 'rate limit' }), { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ items: [{ id: 'G1' }] }) } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const out = await callDeepSeekChat({
+        prompt: 'Return gaps',
+        jsonSchema: { type: 'ARRAY', items: { type: 'OBJECT', properties: { id: { type: 'STRING' } } } },
+      });
+      assert.equal(out, JSON.stringify([{ id: 'G1' }]));
+      assert.equal(sentSchemaHasItems, true);
+      assert.equal(seenAuth.length, 2);
+      assert.ok(seenRedirects.every((r) => r === 'error'));
+
+      // Verify raw keys never leak on auth failure
+      globalThis.fetch = (async () =>
+        new Response('invalid sk-mock-alpha-1111111111', { status: 401 })) as typeof fetch;
+      resetDeepSeekCooldownsForTests();
+      let caught: Error | null = null;
+      try {
+        await callDeepSeekChat({ prompt: 'hi' });
+      } catch (err) {
+        caught = err as Error;
+      }
+      assert.ok(caught);
+      assert.equal(caught.message.includes('sk-mock-alpha'), false);
+      assert.equal(caught.message.includes('sk-mock-bravo'), false);
+    } finally {
+      globalThis.fetch = prevFetch;
+      delete process.env.DEEPSEEK_API_KEY;
+      delete process.env.DEEPSEEK_API_KEY_2;
+      resetDeepSeekCooldownsForTests();
+    }
   });
 });

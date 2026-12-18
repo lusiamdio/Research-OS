@@ -18,7 +18,7 @@ import type {
   VerifiedClaim,
 } from '../src/types/research.ts';
 import { deduplicateAndRankSources, federatedDiscover } from './discovery.ts';
-import { formatGeminiError, getGeminiClient, withRetry } from './gemini.ts';
+import { formatGeminiError, generateAiText } from './gemini.ts';
 import { retrieveRelevantLibrarySources } from './rag.ts';
 
 export function computeCitationTraceabilityPct(
@@ -130,7 +130,6 @@ export async function detectCandidateGaps(
   onModelCall?: () => void
 ): Promise<CandidateResearchGap[]> {
   if (sources.length === 0) return [];
-  const ai = getGeminiClient();
   const corpus = sources
     .slice(0, 14)
     .map(
@@ -140,56 +139,50 @@ export async function detectCandidateGaps(
     .join('\n');
 
   onModelCall?.();
-  const resp = await withRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `You are the Research Gap & Scientific Discovery Engine.
+  const resp = await generateAiText({
+    prompt: `You are the Research Gap & Scientific Discovery Engine.
 Analyze the retrieved literature for: "${question}".
 Identify 3 to 4 **candidate research gaps** (underexplored intersections, missing empirical linkages, geographic/methodological blind spots).
 IMPORTANT SCIENTIFIC INTEGRITY RULE: Label all opportunities strictly as candidate research gaps based on observed coverage, and provide an explicit coverageCaveat explaining that broader archival or non-indexed literature may still exist.
 
 Retrieved Sources:
 ${corpus}`,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.STRING },
-              title: { type: Type.STRING },
-              intersection: { type: Type.STRING },
-              rationale: { type: Type.STRING },
-              evidenceSummary: { type: Type.STRING },
-              proposedQuestions: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              noveltySignal: { type: Type.STRING },
-              relatedSourceIds: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              coverageCaveat: { type: Type.STRING },
-            },
-            required: [
-              'id',
-              'title',
-              'intersection',
-              'rationale',
-              'evidenceSummary',
-              'proposedQuestions',
-              'noveltySignal',
-              'relatedSourceIds',
-              'coverageCaveat',
-            ],
+    thinkingLevel: ThinkingLevel.LOW,
+    jsonSchema: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          id: { type: Type.STRING },
+          title: { type: Type.STRING },
+          intersection: { type: Type.STRING },
+          rationale: { type: Type.STRING },
+          evidenceSummary: { type: Type.STRING },
+          proposedQuestions: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
           },
+          noveltySignal: { type: Type.STRING },
+          relatedSourceIds: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          coverageCaveat: { type: Type.STRING },
         },
+        required: [
+          'id',
+          'title',
+          'intersection',
+          'rationale',
+          'evidenceSummary',
+          'proposedQuestions',
+          'noveltySignal',
+          'relatedSourceIds',
+          'coverageCaveat',
+        ],
       },
-    })
-  );
+    },
+  });
 
   const validIds = new Set(sources.map((s) => s.id));
   const raw = safeJsonParse<CandidateResearchGap[]>(resp.text, []);
@@ -229,7 +222,6 @@ export async function runAutonomousResearchPipeline(
     libraryDocuments,
   } = params;
   const createdAt = new Date().toISOString();
-  const ai = getGeminiClient();
 
   const traces: AgentTrace[] = INITIAL_TRACES.map((t) => ({ ...t }));
   const updateTrace = (agentId: AgentId, patch: Partial<AgentTrace>) => {
@@ -284,41 +276,35 @@ export async function runAutonomousResearchPipeline(
     });
 
     onUsage?.({ modelCalls: 1 });
-    const planResp = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `You are the Research Planning Agent in an enterprise AI Research Operating System.
+    const planResp = await generateAiText({
+      prompt: `You are the Research Planning Agent in an enterprise AI Research Operating System.
 Decompose the research question into objectives, sub-questions, search queries, and select 4 specialized disciplinary agents to convene on the Research Council (e.g., Economics Agent, Labour Market Agent, AI & Emerging Technology Agent, African Development Policy Agent, Epidemiology Agent, etc., tailored specifically to the question).
 Research Question: "${question}"
 Methodology: "${methodology}"
 Regional Priority: ${africaFirst ? 'Africa-First Intelligence & Global Comparative' : 'Global Comparative'}`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              interpretedIntent: { type: Type.STRING },
-              methodologyRationale: { type: Type.STRING },
-              objectives: { type: Type.ARRAY, items: { type: Type.STRING } },
-              subQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-              searchQueries: { type: Type.ARRAY, items: { type: Type.STRING } },
-              regionalScope: { type: Type.STRING },
-              councilDisciplines: { type: Type.ARRAY, items: { type: Type.STRING } },
-            },
-            required: [
-              'interpretedIntent',
-              'methodologyRationale',
-              'objectives',
-              'subQuestions',
-              'searchQueries',
-              'regionalScope',
-              'councilDisciplines',
-            ],
-          },
+      thinkingLevel: ThinkingLevel.LOW,
+      jsonSchema: {
+        type: Type.OBJECT,
+        properties: {
+          interpretedIntent: { type: Type.STRING },
+          methodologyRationale: { type: Type.STRING },
+          objectives: { type: Type.ARRAY, items: { type: Type.STRING } },
+          subQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+          searchQueries: { type: Type.ARRAY, items: { type: Type.STRING } },
+          regionalScope: { type: Type.STRING },
+          councilDisciplines: { type: Type.ARRAY, items: { type: Type.STRING } },
         },
-      })
-    );
+        required: [
+          'interpretedIntent',
+          'methodologyRationale',
+          'objectives',
+          'subQuestions',
+          'searchQueries',
+          'regionalScope',
+          'councilDisciplines',
+        ],
+      },
+    });
 
     const plan = safeJsonParse<ResearchPlan>(planResp.text, {
       interpretedIntent: question,
@@ -438,10 +424,8 @@ Regional Priority: ${africaFirst ? 'Africa-First Intelligence & Global Comparati
     });
 
     onUsage?.({ modelCalls: 1 });
-    const councilResp = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `You are orchestrating the Autonomous Research Council for: "${question}".
+    const councilResp = await generateAiText({
+      prompt: `You are orchestrating the Autonomous Research Council for: "${question}".
 Activate these 4 specialized agents: ${plan.councilDisciplines!.join(', ')}.
 Each specialist agent must independently investigate the retrieved corpus through their disciplinary lens, cite exact source IDs ([S1]..[Sn]) from the corpus, and note disciplinary caveats. Never invent citations.
 
@@ -450,36 +434,32 @@ ${discoveryRes.briefingNotes || 'None'}
 
 Retrieved Source Corpus:
 ${sourceCorpus}`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                specialistName: { type: Type.STRING },
-                discipline: { type: Type.STRING },
-                focusArea: { type: Type.STRING },
-                keyFindings: { type: Type.ARRAY, items: { type: Type.STRING } },
-                methodologyLens: { type: Type.STRING },
-                supportingSourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                caveats: { type: Type.STRING },
-              },
-              required: [
-                'specialistName',
-                'discipline',
-                'focusArea',
-                'keyFindings',
-                'methodologyLens',
-                'supportingSourceIds',
-                'caveats',
-              ],
-            },
+      thinkingLevel: ThinkingLevel.LOW,
+      jsonSchema: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            specialistName: { type: Type.STRING },
+            discipline: { type: Type.STRING },
+            focusArea: { type: Type.STRING },
+            keyFindings: { type: Type.ARRAY, items: { type: Type.STRING } },
+            methodologyLens: { type: Type.STRING },
+            supportingSourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+            caveats: { type: Type.STRING },
           },
+          required: [
+            'specialistName',
+            'discipline',
+            'focusArea',
+            'keyFindings',
+            'methodologyLens',
+            'supportingSourceIds',
+            'caveats',
+          ],
         },
-      })
-    );
+      },
+    });
 
     const councilReports = safeJsonParse<CouncilSpecialistReport[]>(
       councilResp.text,
@@ -508,10 +488,8 @@ ${sourceCorpus}`,
     });
 
     onUsage?.({ modelCalls: 1 });
-    const verResp = await withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `You are the Research Debate & Evidence Verification Engine.
+    const verResp = await generateAiText({
+      prompt: `You are the Research Debate & Evidence Verification Engine.
 1. Run an explicit Research Debate comparing the Council Specialists' reports: identify 2-4 key analytical tensions, disagreements, or consensus points across disciplines.
 2. Perform forensic Claim-Level Verification for 5-8 core claims, providing all Evidence Traceability fields:
    - classification: "established_fact" | "evidence_backed_conclusion" | "interpretation" | "hypothesis" | "conflicting_evidence"
@@ -527,95 +505,91 @@ ${JSON.stringify(councilReports, null, 2)}
 
 Retrieved Source Corpus:
 ${sourceCorpus}`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              debatePoints: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    topic: { type: Type.STRING },
-                    perspectives: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          agent: { type: Type.STRING },
-                          position: { type: Type.STRING },
-                          sourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                        },
-                        required: ['agent', 'position', 'sourceIds'],
-                      },
+      thinkingLevel: ThinkingLevel.MEDIUM,
+      jsonSchema: {
+        type: Type.OBJECT,
+        properties: {
+          debatePoints: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                topic: { type: Type.STRING },
+                perspectives: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      agent: { type: Type.STRING },
+                      position: { type: Type.STRING },
+                      sourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
                     },
-                    synthesisResolution: { type: Type.STRING },
-                    consensusLevel: { type: Type.STRING },
+                    required: ['agent', 'position', 'sourceIds'],
                   },
-                  required: [
-                    'id',
-                    'topic',
-                    'perspectives',
-                    'synthesisResolution',
-                    'consensusLevel',
-                  ],
                 },
+                synthesisResolution: { type: Type.STRING },
+                consensusLevel: { type: Type.STRING },
               },
-              claims: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    statement: { type: Type.STRING },
-                    classification: { type: Type.STRING },
-                    confidence: { type: Type.STRING },
-                    confidenceReason: { type: Type.STRING },
-                    supportingSourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    contradictingSourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    verificationNote: { type: Type.STRING },
-                    supportingPassage: { type: Type.STRING },
-                    sourceMethodology: { type: Type.STRING },
-                    sourceLimitations: { type: Type.STRING },
-                    reasoningChain: { type: Type.STRING },
-                  },
-                  required: [
-                    'id',
-                    'statement',
-                    'classification',
-                    'confidence',
-                    'confidenceReason',
-                    'supportingSourceIds',
-                    'verificationNote',
-                    'supportingPassage',
-                    'sourceMethodology',
-                    'sourceLimitations',
-                    'reasoningChain',
-                  ],
-                },
-              },
-              contradictionsAndGaps: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    type: { type: Type.STRING },
-                    title: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    sourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  },
-                  required: ['type', 'title', 'description', 'sourceIds'],
-                },
-              },
+              required: [
+                'id',
+                'topic',
+                'perspectives',
+                'synthesisResolution',
+                'consensusLevel',
+              ],
             },
-            required: ['debatePoints', 'claims', 'contradictionsAndGaps'],
+          },
+          claims: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                statement: { type: Type.STRING },
+                classification: { type: Type.STRING },
+                confidence: { type: Type.STRING },
+                confidenceReason: { type: Type.STRING },
+                supportingSourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                contradictingSourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                verificationNote: { type: Type.STRING },
+                supportingPassage: { type: Type.STRING },
+                sourceMethodology: { type: Type.STRING },
+                sourceLimitations: { type: Type.STRING },
+                reasoningChain: { type: Type.STRING },
+              },
+              required: [
+                'id',
+                'statement',
+                'classification',
+                'confidence',
+                'confidenceReason',
+                'supportingSourceIds',
+                'verificationNote',
+                'supportingPassage',
+                'sourceMethodology',
+                'sourceLimitations',
+                'reasoningChain',
+              ],
+            },
+          },
+          contradictionsAndGaps: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                type: { type: Type.STRING },
+                title: { type: Type.STRING },
+                description: { type: Type.STRING },
+                sourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+              required: ['type', 'title', 'description', 'sourceIds'],
+            },
           },
         },
-      })
-    );
+        required: ['debatePoints', 'claims', 'contradictionsAndGaps'],
+      },
+    });
 
     const verData = safeJsonParse<{
       debatePoints: CouncilDebatePoint[];
@@ -741,10 +715,8 @@ ${sourceCorpus}`,
     );
 
     onUsage?.({ modelCalls: 1 });
-    const kgPromise = withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Extract a clean knowledge graph (12-18 nodes, 14-24 directed edges) connecting real entities in the retrieved sources and claims for: "${question}".
+    const kgPromise = generateAiText({
+      prompt: `Extract a clean knowledge graph (12-18 nodes, 14-24 directed edges) connecting real entities in the retrieved sources and claims for: "${question}".
 Allowed node types: "publication", "researcher", "institution", "concept", "policy", "country", "technology", "dataset".
 
 Sources:
@@ -758,51 +730,45 @@ ${sources
 
 Verified Claims:
 ${cleanedClaims.map((c) => `${c.id}: ${c.statement}`).join('\n')}`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              nodes: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    label: { type: Type.STRING },
-                    type: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    sourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  },
-                  required: ['id', 'label', 'type'],
-                },
+      thinkingLevel: ThinkingLevel.LOW,
+      jsonSchema: {
+        type: Type.OBJECT,
+        properties: {
+          nodes: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                label: { type: Type.STRING },
+                type: { type: Type.STRING },
+                description: { type: Type.STRING },
+                sourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
               },
-              edges: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    source: { type: Type.STRING },
-                    target: { type: Type.STRING },
-                    relation: { type: Type.STRING },
-                  },
-                  required: ['id', 'source', 'target', 'relation'],
-                },
-              },
+              required: ['id', 'label', 'type'],
             },
-            required: ['nodes', 'edges'],
+          },
+          edges: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                source: { type: Type.STRING },
+                target: { type: Type.STRING },
+                relation: { type: Type.STRING },
+              },
+              required: ['id', 'source', 'target', 'relation'],
+            },
           },
         },
-      })
-    );
+        required: ['nodes', 'edges'],
+      },
+    });
 
     onUsage?.({ modelCalls: 1 });
-    const synthesisPromise = withRetry(() =>
-      ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `You are the Policy Intelligence & Consolidated Synthesis Agent.
+    const synthesisPromise = generateAiText({
+      prompt: `You are the Policy Intelligence & Consolidated Synthesis Agent.
 Synthesize the Research Council's findings, debate resolutions, and verified claims into a consolidated report for: "${question}".
 ${africaFirst ? 'Prioritize actionable African policy, institutional, and regional socioeconomic intelligence alongside global comparative benchmarks.' : ''}
 
@@ -818,33 +784,29 @@ ${JSON.stringify(cleanedDebates, null, 2)}
 
 Retrieved Sources:
 ${sourceCorpus}`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              executiveSummary: { type: Type.STRING },
-              sections: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    heading: { type: Type.STRING },
-                    content: { type: Type.STRING },
-                    citedSourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    linkedClaimIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  },
-                  required: ['heading', 'content', 'citedSourceIds', 'linkedClaimIds'],
-                },
+      thinkingLevel: ThinkingLevel.MEDIUM,
+      jsonSchema: {
+        type: Type.OBJECT,
+        properties: {
+          executiveSummary: { type: Type.STRING },
+          sections: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                heading: { type: Type.STRING },
+                content: { type: Type.STRING },
+                citedSourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                linkedClaimIds: { type: Type.ARRAY, items: { type: Type.STRING } },
               },
-              policyImplications: { type: Type.ARRAY, items: { type: Type.STRING } },
+              required: ['heading', 'content', 'citedSourceIds', 'linkedClaimIds'],
             },
-            required: ['executiveSummary', 'sections', 'policyImplications'],
           },
+          policyImplications: { type: Type.ARRAY, items: { type: Type.STRING } },
         },
-      })
-    );
+        required: ['executiveSummary', 'sections', 'policyImplications'],
+      },
+    });
 
     const [candidateGaps, kgResp, synResp] = await Promise.all([
       gapsPromise,

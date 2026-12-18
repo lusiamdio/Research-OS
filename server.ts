@@ -11,7 +11,21 @@ import {
   detectCandidateGaps,
   runAutonomousResearchPipeline,
 } from './server/agents.ts';
-import { formatGeminiError, getGeminiClient, withRetry } from './server/gemini.ts';
+import {
+  formatGeminiError,
+  generateAiText,
+  getActiveAiProvider,
+  getGeminiClient,
+  isGeminiConfigured,
+  withRetry,
+} from './server/gemini.ts';
+import {
+  getDeepSeekKeyCount,
+  getDeepSeekModel,
+  isDeepSeekConfigured,
+  verifyDeepSeekKeys,
+  type DeepSeekVerificationStatus,
+} from './server/deepseek.ts';
 import { chunkDocumentText } from './server/rag.ts';
 import { getCountryObservatoryProfile } from './server/observatory.ts';
 import {
@@ -169,6 +183,7 @@ export interface CreateAppOptions {
   includeFrontend?: boolean;
   schemaReady?: boolean;
   recheckSchema?: () => Promise<{ ready: boolean; missing: string[] }>;
+  deepseekStatus?: DeepSeekVerificationStatus;
 }
 
 export async function createApp(
@@ -177,6 +192,9 @@ export async function createApp(
   let schemaReady = options.schemaReady ?? true;
   let lastSchemaCheckAt = 0;
   let inFlightSchemaCheck: Promise<boolean> | null = null;
+  const deepseekStatus: DeepSeekVerificationStatus =
+    options.deepseekStatus ??
+    (isDeepSeekConfigured() ? 'active' : 'unconfigured');
   const isProd = process.env.NODE_ENV === 'production';
   const app = express();
   app.set('trust proxy', 1);
@@ -413,10 +431,21 @@ export async function createApp(
       res.json({
         status: ready ? 'operational' : 'degraded',
         timestamp: new Date().toISOString(),
-        geminiConfigured: Boolean(
-          process.env.GEMINI_API_KEY &&
-            process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
-        ),
+        geminiConfigured: isGeminiConfigured(),
+        deepseekConfigured: isDeepSeekConfigured(),
+        deepseekActive: deepseekStatus === 'active',
+        ...(!isProd
+          ? {
+              deepseekStatus,
+              deepseekKeyCount: getDeepSeekKeyCount(),
+            }
+          : {}),
+        aiPrimaryProvider:
+          deepseekStatus === 'active'
+            ? 'deepseek'
+            : isGeminiConfigured()
+              ? 'gemini'
+              : getActiveAiProvider(),
         stripeConfigured: isStripeConfigured(),
         stripeWebhookConfigured: isStripeWebhookConfigured(),
         sessionSecretConfigured: isSessionSecretConfigured(),
@@ -1009,6 +1038,11 @@ export async function createApp(
           oryCallbackUrl: `${getPublicAppOrigin()}${ORY_CALLBACK_PATH}`,
           databaseMode: getDatabaseMode(),
           schemaReady: await resolveSchemaReady(),
+          aiPrimaryProvider: getActiveAiProvider(),
+          deepseekConfigured: isDeepSeekConfigured(),
+          deepseekKeyCount: getDeepSeekKeyCount(),
+          deepseekStatus,
+          deepseekModel: getDeepSeekModel(),
         },
       });
     })
@@ -2353,11 +2387,8 @@ export async function createApp(
         }
         reservationId = reservation.reservationId;
 
-        const ai = getGeminiClient();
-        const response = await withRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: `You are the Data Analysis Agent in a scientific computational lab.
+        const response = await generateAiText({
+          prompt: `You are the Data Analysis Agent in a scientific computational lab.
 Dataset: ${datasetName || 'Uploaded Dataset'}
 Research Objective: ${question || 'Identify key statistical trends, correlations, anomalies, and policy implications.'}
 Computed Summary Statistics (exact values from client engine):
@@ -2367,8 +2398,7 @@ Provide:
 1. A concise interpretation grounded strictly in the provided exact statistics (never invent numbers, never treat statistical associations as causal findings).
 2. Explicit methodological caveats (sample size, potential confounders, ecological fallacy).
 3. A reproducible Python (pandas/scipy) snippet that reproduces this statistical audit.`,
-          })
-        );
+        });
 
         const settlement = await settleEndpointTokens({
           reservationId,
@@ -2472,12 +2502,20 @@ Provide:
 
 async function startServer() {
   assertSessionSecretReady();
-  const schema = await verifyDatabaseSchema();
+  const [schema, deepseekCheck] = await Promise.all([
+    verifyDatabaseSchema(),
+    verifyDeepSeekKeys(),
+  ]);
   if (!schema.ready) {
     console.error(
       `[SILACIA] DATABASE SCHEMA CHECK FAILED — missing: ${schema.missing.join(', ')}. ` +
         'Run supabase/migrations/20261218_security_hardening.sql in the Supabase SQL Editor. ' +
         'Metered API routes will fail closed (503) until applied.'
+    );
+  }
+  if (deepseekCheck.configured) {
+    console.log(
+      `[SILACIA] DeepSeek status: ${deepseekCheck.status} (${deepseekCheck.availableCount}/${deepseekCheck.keyCount} key(s) ready, model=${getDeepSeekModel()}).`
     );
   }
 
@@ -2486,6 +2524,7 @@ async function startServer() {
     includeFrontend: true,
     schemaReady: schema.ready,
     recheckSchema: verifyDatabaseSchema,
+    deepseekStatus: deepseekCheck.status,
   });
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SILACIA listening on http://localhost:${PORT}`);

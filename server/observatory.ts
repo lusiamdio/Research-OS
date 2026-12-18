@@ -4,7 +4,7 @@ import type {
   CountryIndicatorPoint,
   CountryObservatoryProfile,
 } from '../src/types/research.ts';
-import { getGeminiClient, withRetry } from './gemini.ts';
+import { generateAiText } from './gemini.ts';
 
 const WB_INDICATORS: Array<{
   code: string;
@@ -193,7 +193,6 @@ export async function getCountryObservatoryProfile(
 
   if (includeBrief) {
     try {
-      const ai = getGeminiClient();
       const indicatorSummary = indicators
         .map(
           (i) =>
@@ -201,11 +200,9 @@ export async function getCountryObservatoryProfile(
         )
         .join('\n');
 
-      const resp = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `Generate an objective, evidence-based Country Intelligence Brief for ${country.name} (${country.region}, Capital: ${country.capital}).
-Use the live World Bank & OpenAlex data provided below plus verified institutional context via Google Search if helpful, without fabricating numbers where data is missing.
+      const resp = await generateAiText({
+        prompt: `Generate an objective, evidence-based Country Intelligence Brief for ${country.name} (${country.region}, Capital: ${country.capital}).
+Use the live World Bank & OpenAlex data provided below plus verified institutional context, without fabricating numbers where data is missing.
 
 Live World Bank Indicators:
 ${indicatorSummary}
@@ -216,30 +213,26 @@ Works Since 2021: ${researchMetrics.recentWorksCount}
 Top Institutions: ${researchMetrics.topInstitutions.map((t) => `${t.name} (${t.worksCount})`).join(', ')}
 
 Provide a concise executive summary and 8 category assessments: Economy, Education, Governance, Technology, Development, Investment, Research, Policy Outlook.`,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                summary: { type: Type.STRING },
-                categories: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      category: { type: Type.STRING },
-                      assessment: { type: Type.STRING },
-                    },
-                    required: ['category', 'assessment'],
-                  },
+        thinkingLevel: ThinkingLevel.LOW,
+        jsonSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING },
+            categories: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  category: { type: Type.STRING },
+                  assessment: { type: Type.STRING },
                 },
+                required: ['category', 'assessment'],
               },
-              required: ['summary', 'categories'],
             },
           },
-        })
-      );
+          required: ['summary', 'categories'],
+        },
+      });
 
       intelligenceBrief = JSON.parse(resp.text || '{}');
     } catch {

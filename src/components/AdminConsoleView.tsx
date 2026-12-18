@@ -61,6 +61,11 @@ interface AdminOverviewData {
     oryCallbackUrl?: string;
     databaseMode: string;
     schemaReady?: boolean;
+    aiPrimaryProvider?: 'deepseek' | 'gemini' | 'none';
+    deepseekConfigured?: boolean;
+    deepseekKeyCount?: number;
+    deepseekStatus?: 'unconfigured' | 'active' | 'no_balance' | 'invalid' | 'unreachable';
+    deepseekModel?: string;
   };
 }
 
@@ -655,6 +660,25 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                             </button>
                           </div>
                         )}
+                      </dd>
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <dt className="text-slate-400">AI Research Engine</dt>
+                      <dd className="mt-0.5 text-slate-700 dark:text-slate-300">
+                        {data.configuration.deepseekConfigured
+                          ? `DeepSeek (${data.configuration.deepseekModel || 'deepseek-chat'}, ${data.configuration.deepseekKeyCount ?? 1} key${(data.configuration.deepseekKeyCount ?? 1) === 1 ? '' : 's'}, ${
+                              data.configuration.deepseekStatus === 'active'
+                                ? 'verified'
+                                : data.configuration.deepseekStatus === 'no_balance'
+                                  ? 'no balance — using Gemini fallback'
+                                  : data.configuration.deepseekStatus === 'invalid'
+                                    ? 'key rejected — using Gemini fallback'
+                                    : 'unreachable — using Gemini fallback'
+                            }) · Gemini for web search, PDFs & fallback`
+                          : data.configuration.aiPrimaryProvider === 'gemini'
+                            ? 'Gemini (default)'
+                            : 'Not configured'}
                       </dd>
                     </div>
 
